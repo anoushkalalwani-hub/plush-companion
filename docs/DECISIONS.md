@@ -43,6 +43,7 @@ Owners are `TBD` until someone is assigned.
 | D-024 | Cartesia for Winston's voice instead of Groq | Proposed: owner's choice, awaiting her sign-off | Anoushka Lalwani | — |
 | D-025 | Local Kokoro voice for Winston | Proposed: owner's choice, awaiting her sign-off | Anoushka Lalwani | — |
 | D-026 | Running the whole simulator on a Raspberry Pi, keys included **[safety]** | Proposed: owner's choice, exception to a project rule | Anoushka Lalwani | Before any child use |
+| D-027 | Mouth motor that moves while Winston speaks, and a temporary Windows audio bridge | Proposed: implemented for developer testing, awaiting owner sign-off | Anoushka Lalwani | Before any child use |
 
 ---
 
@@ -420,3 +421,16 @@ Owners are `TBD` until someone is assigned.
   - The thinking chime is generated in memory on both.
   - Nothing here changes the safety pipeline.
 - **Decision:** Chosen by Anoushka Lalwani, project owner, 2026-11-16, for adult developer testing only. She marks it Accepted; a child-safety reviewer should see it before the pilot.
+
+## D-027 — Mouth motor that moves while Winston speaks, and a temporary Windows audio bridge
+
+- **Status:** Proposed: implemented for adult developer testing; awaiting the owner's sign-off
+- **PRD refs:** none found. The PRD does not mention a moving mouth, so this is a scope question for the owner.
+- **Context:** The plush has a DC mouth motor on an L293D driver. While the Pi 3 B+ has no speaker of its own, replies are played on a Windows computer on the same private network.
+- **What was built (agent-drafted, unreviewed):**
+  - `device/audio/mouth.py`: drives one L293D channel forward while a reply plays. Off unless `WINSTON_MOUTH_ENABLED` is set. The channel, duty cycle, PWM frequency and the longest run are settings.
+  - `device/audio/playback.py`: the mouth starts only once the audio is decoded and ready, and stops when playback ends, fails, times out or is cancelled. A watchdog stops it after the reply's own length plus 1.5 s. The thinking chime never moves the mouth.
+  - `WINSTON_WINDOWS_AUDIO_URL` sends the audio to a receiver on a Windows computer, which answers only once playback has finished. This is for private-network developer testing only and goes away once the Pi has a USB speaker.
+  - `device/motor_diagnostic.py`: a bounded, supervised motor test with a read-only mode, a signals mode for metering with the motor battery disconnected, and a forced stop.
+- **Not changed:** the safety pipeline, the models, the voice and the microphone path. Only validated text or a predefined template is ever spoken, so the mouth only ever moves for those.
+- **Open for the owner:** whether a moving mouth is in scope; motor and battery ratings (the 70% duty at 1 kHz on 9 V comes from earlier testing, not from a rating); pull-down resistors on the L293D enable lines, so the motor stays off while the Pi boots or if it crashes.

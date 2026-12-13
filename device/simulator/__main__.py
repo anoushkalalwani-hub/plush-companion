@@ -42,6 +42,7 @@ from backend.speech.kokoro_local import KokoroConfig, KokoroSpeaker, KokoroTTS
 from device.audio.cues import play_thinking_cue
 from device.audio.devices import device_from_text, list_devices
 from device.audio.microphone import pcm_to_wav, record_until_enter
+from device.audio.mouth import MouthConfig, mouth_from_env
 from device.audio.playback import player_for
 from device.simulator.chat import Turn, text_turn, voice_turn
 from device.simulator.voices import FallbackSpeaker, backup_speaker
@@ -69,6 +70,13 @@ def _show(turn: Turn) -> None:
     if turn.note:
         details.append(turn.note)
     print(f"        ({', '.join(details)})\n")
+
+
+def _mouth_cap() -> float:
+    try:
+        return MouthConfig.from_env().max_seconds
+    except ValueError:
+        return MouthConfig().max_seconds
 
 
 async def _chat(args: argparse.Namespace) -> int:
@@ -105,7 +113,10 @@ async def _chat(args: argparse.Namespace) -> int:
         return 2
     input_device = device_from_text(args.input_device or os.environ.get("AUDIO_INPUT_DEVICE"))
     output_device = device_from_text(args.output_device or os.environ.get("AUDIO_OUTPUT_DEVICE"))
-    play = player_for(output_device)
+    play = player_for(output_device)  # Chime: the mouth stays still.
+    # Replies and the greeting move the mouth while they play (D-027). Off unless enabled.
+    mouth = mouth_from_env()
+    speech_play = player_for(output_device, mouth=mouth, max_mouth_seconds=_mouth_cap())
 
     settings = Settings.from_env()
     client = GroqClient(groq)
@@ -139,18 +150,19 @@ async def _chat(args: argparse.Namespace) -> int:
             await client.aclose()
             if stt:
                 await stt.aclose()
+            mouth.close()
             return 2
-        speaker = FallbackSpeaker(KokoroSpeaker(local, player=play), system_voice)
+        speaker = FallbackSpeaker(KokoroSpeaker(local, player=speech_play), system_voice)
     elif cartesia:
         if args.voice:
             cartesia = replace(cartesia, voice_id=args.voice)
         tts = CartesiaTTS(cartesia)
-        speaker = FallbackSpeaker(CartesiaSpeaker(tts, player=play), system_voice)
+        speaker = FallbackSpeaker(CartesiaSpeaker(tts, player=speech_play), system_voice)
     elif voice:
         if args.voice:
             voice = replace(voice, voice=args.voice)
         tts = GroqOrpheus(voice)
-        speaker = FallbackSpeaker(GroqVoiceSpeaker(tts, player=play), system_voice)
+        speaker = FallbackSpeaker(GroqVoiceSpeaker(tts, player=speech_play), system_voice)
     else:
         speaker = system_voice
     session = sessions.create(device_id=DEVICE_ID)
@@ -185,6 +197,7 @@ async def _chat(args: argparse.Namespace) -> int:
     except (KeyboardInterrupt, EOFError):
         print()
     finally:
+        mouth.close()  # Motor off before anything else that might fail.
         await client.aclose()
         if stt:
             await stt.aclose()

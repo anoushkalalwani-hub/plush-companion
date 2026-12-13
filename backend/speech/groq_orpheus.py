@@ -26,7 +26,7 @@ class GroqVoiceConfig:
     api_key: str = field(repr=False)
     tts_model: str
     voice: str
-    direction: str = "[warm]"
+    direction: str = "[cheerful]"
     timeout_seconds: float = 20.0
 
     @classmethod

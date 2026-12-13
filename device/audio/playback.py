@@ -2,16 +2,26 @@
 
 USB speakers often accept only 44.1 or 48 kHz. If the speaker refuses the audio's own rate, the
 audio is resampled to the speaker's preferred rate and played again.
+
+For adult developer testing, WINSTON_WINDOWS_AUDIO_URL can send the audio to a Windows computer
+on the private network instead of the Pi's own speaker (temporary bridge, D-027).
 """
 
 import asyncio
+import os
 import struct
+import urllib.error
+import urllib.request
 from array import array
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from backend.speech.base import SpeechError
 from device.audio.devices import Device, default_rate
+from device.audio.mouth import WATCHDOG_MARGIN_SECONDS, Mouth, moving
+
+WINDOWS_AUDIO_URL_ENV = "WINSTON_WINDOWS_AUDIO_URL"
+WINDOWS_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -100,11 +110,48 @@ async def play_wav(data: bytes, device: Device = None) -> None:
     await asyncio.to_thread(_play_blocking, decode_wav(data), device)
 
 
+def duration_seconds(audio: Audio) -> float:
+    frame = audio.channels * audio.sample_width
+    return len(audio.pcm) / (frame * audio.sample_rate) if frame and audio.sample_rate else 0.0
+
+
+def _post_wav(url: str, data: bytes, timeout: float) -> None:
+    """Send the WAV to the Windows receiver, which replies 200 only once playback has finished."""
+    request = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "audio/wav"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.status != 200:
+                raise SpeechError("Windows playback failed")
+    except urllib.error.HTTPError as exc:
+        raise SpeechError("Windows playback failed") from exc
+    except OSError as exc:  # URLError, timeouts and refused connections.
+        raise SpeechError("Windows speaker unavailable") from exc
+
+
 Player = Callable[[bytes], Awaitable[None]]
 
 
-def player_for(device: Device) -> Player:
+def player_for(
+    device: Device, mouth: Mouth | None = None, max_mouth_seconds: float = 60.0
+) -> Player:
+    """A player for one speaker. With a mouth, the motor runs exactly while the audio plays (D-027).
+
+    WINDOWS_AUDIO_URL_ENV, when set, sends the audio to a Windows computer on the private
+    network instead (temporary developer bridge); the receiver answers only after playback ends,
+    so the mouth stops at the right moment there too.
+    """
+
     async def play(data: bytes) -> None:
-        await play_wav(data, device)
+        audio = decode_wav(data)  # Reject bad audio before the mouth moves.
+        # Watchdog: the reply's own length plus a margin, never more than the configured cap.
+        limit = min(max_mouth_seconds, duration_seconds(audio) + WATCHDOG_MARGIN_SECONDS)
+        url = os.environ.get(WINDOWS_AUDIO_URL_ENV)
+        async with moving(mouth, limit):
+            if url:
+                await asyncio.to_thread(_post_wav, url, data, WINDOWS_TIMEOUT_SECONDS)
+            else:
+                await asyncio.to_thread(_play_blocking, audio, device)
 
     return play
