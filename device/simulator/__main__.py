@@ -72,13 +72,6 @@ def _show(turn: Turn) -> None:
     print(f"        ({', '.join(details)})\n")
 
 
-def _mouth_cap() -> float:
-    try:
-        return MouthConfig.from_env().max_seconds
-    except ValueError:
-        return MouthConfig().max_seconds
-
-
 async def _chat(args: argparse.Namespace) -> int:
     if args.speaker == "mac":
         args.speaker = "system"
@@ -116,7 +109,7 @@ async def _chat(args: argparse.Namespace) -> int:
     play = player_for(output_device)  # Chime: the mouth stays still.
     # Replies and the greeting move the mouth while they play (D-027). Off unless enabled.
     mouth = mouth_from_env()
-    speech_play = player_for(output_device, mouth=mouth, max_mouth_seconds=_mouth_cap())
+    speech_play = player_for(output_device, mouth, MouthConfig.from_env_or_default())
 
     settings = Settings.from_env()
     client = GroqClient(groq)

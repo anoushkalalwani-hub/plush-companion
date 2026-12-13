@@ -8,7 +8,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from backend.speech.base import SpeechError
-from device.audio import mouth as mouth_module
 from device.audio import playback
 from device.audio.microphone import pcm_to_wav
 from device.audio.mouth import L293DMouth, MouthConfig, NoMouth, mouth_from_env, moving
@@ -44,7 +43,7 @@ class MockMouth:
 
 async def test_mouth_runs_only_inside_the_block():
     mouth = MockMouth()
-    async with moving(mouth, max_seconds=5):
+    async with moving(mouth, run_for=5):
         assert mouth.running
     assert not mouth.running and mouth.events == ["start", "stop"]
 
@@ -52,7 +51,7 @@ async def test_mouth_runs_only_inside_the_block():
 async def test_mouth_stops_when_playback_raises():
     mouth = MockMouth()
     with pytest.raises(SpeechError):
-        async with moving(mouth, max_seconds=5):
+        async with moving(mouth, run_for=5):
             raise SpeechError("speaker refused the audio")
     assert not mouth.running
 
@@ -62,7 +61,7 @@ async def test_mouth_stops_when_playback_is_cancelled():
     started = asyncio.Event()
 
     async def speak():
-        async with moving(mouth, max_seconds=5):
+        async with moving(mouth, run_for=5):
             started.set()
             await asyncio.sleep(10)
 
@@ -77,14 +76,14 @@ async def test_mouth_stops_when_playback_is_cancelled():
 
 async def test_watchdog_stops_the_mouth_even_if_playback_hangs():
     mouth = MockMouth()
-    async with moving(mouth, max_seconds=0.05):
+    async with moving(mouth, run_for=0.05):
         await asyncio.sleep(0.2)
         assert not mouth.running  # Stopped by the watchdog while still "playing".
 
 
 async def test_motor_fault_does_not_silence_the_reply(capsys):
     mouth, played = MockMouth(fail_start=True), []
-    async with moving(mouth, max_seconds=5):
+    async with moving(mouth, run_for=5):
         played.append(True)
     assert played == [True] and mouth.events[-1] == "stop"
     assert "failed to start" in capsys.readouterr().err
@@ -129,20 +128,50 @@ async def test_bad_audio_never_moves_the_mouth():
     assert mouth.events == []
 
 
-async def test_watchdog_follows_the_length_of_the_reply(monkeypatch):
-    """A 0.1 s reply whose playback hangs stops the mouth after about 0.1 s + the margin."""
+async def test_mouth_runs_for_the_length_of_the_reply_not_the_request(monkeypatch):
+    """A 0.1 s reply whose playback takes longer stops the mouth after about 0.1 s."""
     monkeypatch.delenv("WINSTON_WINDOWS_AUDIO_URL", raising=False)
-    monkeypatch.setattr(mouth_module, "WATCHDOG_MARGIN_SECONDS", 0.05)
-    monkeypatch.setattr(playback, "WATCHDOG_MARGIN_SECONDS", 0.05)
     mouth, seen = MockMouth(), []
 
-    def hangs(audio, device):
-        time.sleep(0.4)
+    def slow(audio, device):
+        time.sleep(0.05)
+        seen.append(mouth.running)
+        time.sleep(0.35)
         seen.append(mouth.running)
 
-    monkeypatch.setattr(playback, "_play_blocking", hangs)
-    await player_for(None, mouth=mouth)(synthetic_wav(0.1))
-    assert seen == [False]
+    monkeypatch.setattr(playback, "_play_blocking", slow)
+    await player_for(None, mouth)(synthetic_wav(0.1))
+    assert seen == [True, False]
+
+
+async def test_mouth_waits_for_the_delay_before_moving(monkeypatch):
+    monkeypatch.delenv("WINSTON_WINDOWS_AUDIO_URL", raising=False)
+    mouth, seen = MockMouth(), []
+
+    def plays(audio, device):
+        seen.append(mouth.running)
+        time.sleep(0.3)
+        seen.append(mouth.running)
+
+    monkeypatch.setattr(playback, "_play_blocking", plays)
+    await player_for(None, mouth, MouthConfig(delay_seconds=0.15))(synthetic_wav(1.0))
+    assert seen == [False, True] and not mouth.running
+
+
+async def test_cancelled_during_the_delay_the_mouth_never_moves():
+    mouth = MockMouth()
+
+    async def speak():
+        async with moving(mouth, run_for=5, delay=0.2):
+            await asyncio.sleep(10)
+
+    task = asyncio.create_task(speak())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.3)
+    assert "start" not in mouth.events and not mouth.running
 
 
 async def test_player_without_a_mouth_still_plays(monkeypatch):
@@ -199,7 +228,7 @@ async def test_bridge_moves_the_mouth_until_the_receiver_finishes(monkeypatch, r
     r = receiver(delay=0.2)
     monkeypatch.setenv("WINSTON_WINDOWS_AUDIO_URL", r.url)
     mouth, wav = MockMouth(), synthetic_wav(1.0)
-    task = asyncio.create_task(player_for(None, mouth=mouth)(wav))
+    task = asyncio.create_task(player_for(None, mouth, MouthConfig(delay_seconds=0))(wav))
     await asyncio.sleep(0.1)
     assert mouth.running  # Still "playing" on Windows.
     await task
@@ -230,7 +259,7 @@ async def test_bridge_network_timeout_stops_the_mouth(monkeypatch, receiver):
     monkeypatch.setattr(playback, "WINDOWS_TIMEOUT_SECONDS", 0.1)
     mouth = MockMouth()
     with pytest.raises(SpeechError):
-        await player_for(None, mouth=mouth, max_mouth_seconds=30)(synthetic_wav(5.0))
+        await player_for(None, mouth)(synthetic_wav(5.0))
     assert not mouth.running
 
 
@@ -257,15 +286,24 @@ def test_settings_are_read_and_checked():
     config = MouthConfig.from_env(
         {"WINSTON_MOUTH_ENABLED": "true", "WINSTON_MOUTH_CHANNEL": "1", "WINSTON_MOUTH_DUTY": "55"}
     )
-    assert (config.enabled, config.channel, config.duty, config.hz) == (True, 1, 55.0, 1000)
-    for bad in ({"WINSTON_MOUTH_CHANNEL": "2"}, {"WINSTON_MOUTH_DUTY": "0"}):
+    assert (config.enabled, config.channels, config.duty, config.hz) == (True, (1,), 55.0, 1000)
+    assert config.delay_seconds is None  # Chosen by the playback route.
+    both = MouthConfig.from_env(
+        {"WINSTON_MOUTH_CHANNEL": "both", "WINSTON_MOUTH_DELAY_SECONDS": "0.3"}
+    )
+    assert (both.channels, both.delay_seconds) == ((0, 1), 0.3)
+    for bad in (
+        {"WINSTON_MOUTH_CHANNEL": "2"},
+        {"WINSTON_MOUTH_DUTY": "0"},
+        {"WINSTON_MOUTH_DELAY_SECONDS": "5"},
+    ):
         with pytest.raises(ValueError):
             MouthConfig.from_env(bad)
 
 
 def test_bad_settings_leave_the_mouth_off(capsys):
     mouth = mouth_from_env({"WINSTON_MOUTH_ENABLED": "1", "WINSTON_MOUTH_CHANNEL": "7"})
-    assert isinstance(mouth, NoMouth) and "must be 0 or 1" in capsys.readouterr().err
+    assert isinstance(mouth, NoMouth) and "must be 0, 1 or both" in capsys.readouterr().err
 
 
 def test_missing_hardware_means_talking_without_the_mouth(capsys):
@@ -304,18 +342,20 @@ class FakePWM:
         self.enabled = False
 
 
-def fake_board(store):
+def fake_board(boards):
     def hardware(forward, reverse, pwm_channel, hz):
-        store.update(fwd=FakePin(forward), rev=FakePin(reverse), pwm=FakePWM(pwm_channel, hz))
-        return store["fwd"], store["rev"], store["pwm"]
+        board = {"fwd": FakePin(forward), "rev": FakePin(reverse), "pwm": FakePWM(pwm_channel, hz)}
+        boards.append(board)
+        return board["fwd"], board["rev"], board["pwm"]
 
     return hardware
 
 
 @pytest.mark.parametrize(("channel", "pins"), [(0, (22, 23, 0)), (1, (24, 25, 1))])
 def test_l293d_mouth_drives_the_right_pins(channel, pins):
-    board = {}
-    mouth = L293DMouth(MouthConfig(enabled=True, channel=channel, duty=70), fake_board(board))
+    boards = []
+    mouth = L293DMouth(MouthConfig(enabled=True, channels=(channel,), duty=70), fake_board(boards))
+    [board] = boards
     assert (board["fwd"].gpio, board["rev"].gpio, board["pwm"].channel) == pins
     assert board["pwm"].duty == 0  # Off from the first moment.
     mouth.start()
@@ -328,11 +368,35 @@ def test_l293d_mouth_drives_the_right_pins(channel, pins):
     assert board["pwm"].duty == 0
 
 
+def test_both_channels_move_and_stop_together():
+    boards = []
+    mouth = L293DMouth(MouthConfig(enabled=True, channels=(0, 1)), fake_board(boards))
+    mouth.start()
+    assert [b["pwm"].duty for b in boards] == [70, 70]
+    mouth.stop()
+    assert [b["pwm"].duty for b in boards] == [0, 0]
+    mouth.close()
+
+
+def test_a_channel_that_fails_to_open_releases_the_other():
+    boards = []
+    board = fake_board(boards)
+
+    def second_fails(forward, reverse, pwm_channel, hz):
+        if pwm_channel == 1:
+            raise OSError("PWM1 missing")
+        return board(forward, reverse, pwm_channel, hz)
+
+    with pytest.raises(OSError):
+        L293DMouth(MouthConfig(enabled=True, channels=(0, 1)), second_fails)
+    assert boards[0]["fwd"].closed and not boards[0]["pwm"].enabled
+
+
 def test_l293d_stop_and_close_are_safe_to_repeat():
-    board = {}
-    mouth = L293DMouth(MouthConfig(enabled=True), fake_board(board))
+    boards = []
+    mouth = L293DMouth(MouthConfig(enabled=True), fake_board(boards))
     mouth.stop()
     mouth.stop()
     mouth.close()
     mouth.close()
-    assert board["pwm"].duty == 0
+    assert boards[0]["pwm"].duty == 0

@@ -429,7 +429,8 @@ Owners are `TBD` until someone is assigned.
 - **Context:** The plush has a DC mouth motor on an L293D driver. While the Pi 3 B+ has no speaker of its own, replies are played on a Windows computer on the same private network.
 - **What was built (agent-drafted, unreviewed):**
   - `device/audio/mouth.py`: drives one L293D channel forward while a reply plays. Off unless `WINSTON_MOUTH_ENABLED` is set. The channel, duty cycle, PWM frequency and the longest run are settings.
-  - `device/audio/playback.py`: the mouth starts only once the audio is decoded and ready, and stops when playback ends, fails, times out or is cancelled. A watchdog stops it after the reply's own length plus 1.5 s. The thinking chime never moves the mouth.
+  - `device/audio/playback.py`: the mouth starts only once the audio is decoded and ready, runs for the audio's own length, and stops early if playback ends, fails, times out or is cancelled. On the Windows bridge it waits 0.25 s first (an estimate of the bridge's lag, set by `WINSTON_MOUTH_DELAY_SECONDS`). The thinking chime never moves the mouth.
+  - `WINSTON_MOUTH_CHANNEL=both` drives both L293D channels, as the earlier Pi 4 setup did, for when it is unclear which channel the motor is on.
   - `WINSTON_WINDOWS_AUDIO_URL` sends the audio to a receiver on a Windows computer, which answers only once playback has finished. This is for private-network developer testing only and goes away once the Pi has a USB speaker.
   - `device/motor_diagnostic.py`: a bounded, supervised motor test with a read-only mode, a signals mode for metering with the motor battery disconnected, and a forced stop.
 - **Not changed:** the safety pipeline, the models, the voice and the microphone path. Only validated text or a predefined template is ever spoken, so the mouth only ever moves for those.
