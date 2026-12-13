@@ -1,17 +1,22 @@
 """The mouth motor runs exactly while a reply plays (D-027). A mock motor; no hardware, no sound."""
 
 import asyncio
+import math
 import threading
 import time
+from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from backend.speech.base import SpeechError
 from device.audio import playback
+from device.audio.lipsync import LipSyncSettings, mouth_schedule
 from device.audio.microphone import pcm_to_wav
 from device.audio.mouth import L293DMouth, MouthConfig, NoMouth, mouth_from_env, moving
-from device.audio.playback import player_for
+from device.audio.playback import decode_wav, player_for
+
+CONTINUOUS = MouthConfig(style="continuous")
 
 
 def synthetic_wav(seconds: float, rate: int = 8000) -> bytes:
@@ -102,7 +107,7 @@ async def test_local_playback_moves_the_mouth_only_while_audio_plays(monkeypatch
         seen.append(mouth.running)
 
     monkeypatch.setattr(playback, "_play_blocking", fake_play)
-    play = player_for(None, mouth=mouth)
+    play = player_for(None, mouth, CONTINUOUS)
     assert not mouth.running
     await play(synthetic_wav(0.5))
     assert seen == [True, True] and not mouth.running
@@ -117,14 +122,14 @@ async def test_local_playback_failure_stops_the_mouth(monkeypatch):
 
     monkeypatch.setattr(playback, "_play_blocking", broken)
     with pytest.raises(SpeechError):
-        await player_for(None, mouth=mouth)(synthetic_wav(0.2))
+        await player_for(None, mouth, CONTINUOUS)(synthetic_wav(0.2))
     assert not mouth.running and mouth.events == ["start", "stop"]
 
 
 async def test_bad_audio_never_moves_the_mouth():
     mouth = MockMouth()
     with pytest.raises(SpeechError):
-        await player_for(None, mouth=mouth)(b"not a wav")
+        await player_for(None, mouth, CONTINUOUS)(b"not a wav")
     assert mouth.events == []
 
 
@@ -138,7 +143,7 @@ async def test_mouth_keeps_moving_until_playback_really_ends(monkeypatch):
         seen.append(mouth.running)
 
     monkeypatch.setattr(playback, "_play_blocking", plays_late)
-    await player_for(None, mouth)(synthetic_wav(0.1))
+    await player_for(None, mouth, CONTINUOUS)(synthetic_wav(0.1))
     assert seen == [True] and not mouth.running
 
 
@@ -153,7 +158,7 @@ async def test_watchdog_follows_the_length_of_the_reply(monkeypatch):
         seen.append(mouth.running)
 
     monkeypatch.setattr(playback, "_play_blocking", hangs)
-    await player_for(None, mouth)(synthetic_wav(0.1))
+    await player_for(None, mouth, CONTINUOUS)(synthetic_wav(0.1))
     assert seen == [False]
 
 
@@ -167,7 +172,9 @@ async def test_mouth_waits_for_the_delay_before_moving(monkeypatch):
         seen.append(mouth.running)
 
     monkeypatch.setattr(playback, "_play_blocking", plays)
-    await player_for(None, mouth, MouthConfig(delay_seconds=0.15))(synthetic_wav(1.0))
+    await player_for(None, mouth, MouthConfig(delay_seconds=0.15, style="continuous"))(
+        synthetic_wav(1.0)
+    )
     assert seen == [False, True] and not mouth.running
 
 
@@ -241,7 +248,9 @@ async def test_bridge_moves_the_mouth_until_the_receiver_finishes(monkeypatch, r
     r = receiver(delay=0.2)
     monkeypatch.setenv("WINSTON_WINDOWS_AUDIO_URL", r.url)
     mouth, wav = MockMouth(), synthetic_wav(1.0)
-    task = asyncio.create_task(player_for(None, mouth, MouthConfig(delay_seconds=0))(wav))
+    task = asyncio.create_task(
+        player_for(None, mouth, MouthConfig(delay_seconds=0, style="continuous"))(wav)
+    )
     await asyncio.sleep(0.1)
     assert mouth.running  # Still "playing" on Windows.
     await task
@@ -252,7 +261,7 @@ async def test_bridge_error_status_stops_the_mouth(monkeypatch, receiver):
     monkeypatch.setenv("WINSTON_WINDOWS_AUDIO_URL", receiver(delay=0, status=500).url)
     mouth = MockMouth()
     with pytest.raises(SpeechError):
-        await player_for(None, mouth=mouth)(synthetic_wav(0.2))
+        await player_for(None, mouth, CONTINUOUS)(synthetic_wav(0.2))
     assert not mouth.running
 
 
@@ -263,7 +272,7 @@ async def test_bridge_unreachable_stops_the_mouth(monkeypatch, receiver):
     monkeypatch.setenv("WINSTON_WINDOWS_AUDIO_URL", url)
     mouth = MockMouth()
     with pytest.raises(SpeechError):
-        await player_for(None, mouth=mouth)(synthetic_wav(0.2))
+        await player_for(None, mouth, CONTINUOUS)(synthetic_wav(0.2))
     assert not mouth.running
 
 
@@ -272,14 +281,14 @@ async def test_bridge_network_timeout_stops_the_mouth(monkeypatch, receiver):
     monkeypatch.setattr(playback, "WINDOWS_TIMEOUT_SECONDS", 0.1)
     mouth = MockMouth()
     with pytest.raises(SpeechError):
-        await player_for(None, mouth)(synthetic_wav(5.0))
+        await player_for(None, mouth, CONTINUOUS)(synthetic_wav(5.0))
     assert not mouth.running
 
 
 async def test_bridge_cancellation_stops_the_mouth_at_once(monkeypatch, receiver):
     monkeypatch.setenv("WINSTON_WINDOWS_AUDIO_URL", receiver(delay=1.0).url)
     mouth = MockMouth()
-    task = asyncio.create_task(player_for(None, mouth=mouth)(synthetic_wav(2.0)))
+    task = asyncio.create_task(player_for(None, mouth, CONTINUOUS)(synthetic_wav(2.0)))
     await asyncio.sleep(0.1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -413,3 +422,98 @@ def test_l293d_stop_and_close_are_safe_to_repeat():
     mouth.close()
     mouth.close()
     assert boards[0]["pwm"].duty == 0
+
+
+# ------------------------------------------------------------------ words style (lip sync)
+
+
+def bursts(pattern: list[tuple[float, float]], rate: int = 8000) -> bytes:
+    """A WAV of (seconds, loudness 0-1) pieces of a 200 Hz tone; loudness 0 is silence."""
+    samples = array("h")
+    for seconds, level in pattern:
+        for i in range(int(rate * seconds)):
+            samples.append(int(level * 12000 * math.sin(2 * math.pi * 200 * i / rate)))
+    return pcm_to_wav(samples.tobytes(), rate)
+
+
+def test_silence_never_opens_the_mouth():
+    assert mouth_schedule(decode_wav(synthetic_wav(1.0))) == []
+
+
+def test_each_word_opens_and_closes_the_mouth():
+    words = bursts([(0.2, 0), (0.2, 1), (0.2, 0), (0.2, 1), (0.2, 0), (0.2, 1), (0.2, 0)])
+    schedule = mouth_schedule(decode_wav(words))
+    assert len(schedule) == 3
+    for (opens, closes), word_start in zip(schedule, (0.2, 0.6, 1.0), strict=True):
+        assert abs(opens - word_start) <= 0.04 and abs(closes - (word_start + 0.2)) <= 0.04
+
+
+def test_a_long_sound_is_chopped_so_the_mouth_keeps_moving():
+    settings = LipSyncSettings()
+    schedule = mouth_schedule(decode_wav(bursts([(1.5, 1)])), settings)
+    assert len(schedule) >= 3
+    for opens, closes in schedule:
+        assert settings.min_open - 1e-9 <= closes - opens <= settings.max_open + 0.03
+    for (_, closed), (reopened, _) in zip(schedule, schedule[1:], strict=False):
+        assert reopened - closed >= settings.min_closed - 1e-9
+
+
+def test_a_dip_between_syllables_closes_the_mouth():
+    syllables = bursts([(0.2, 0), (0.2, 1), (0.08, 0.3), (0.2, 1), (0.2, 0)])
+    assert len(mouth_schedule(decode_wav(syllables))) == 2
+
+
+def test_quiet_words_still_move_the_mouth_relative_to_the_reply():
+    soft = bursts([(0.2, 0), (0.2, 0.15), (0.2, 0), (0.2, 0.15), (0.2, 0)])
+    assert len(mouth_schedule(decode_wav(soft))) == 2
+
+
+async def test_words_style_pulses_the_motor_in_time_with_the_audio(monkeypatch):
+    monkeypatch.delenv("WINSTON_WINDOWS_AUDIO_URL", raising=False)
+    mouth, samples = MockMouth(), []
+    wav = bursts([(0.1, 0), (0.2, 1), (0.25, 0), (0.2, 1), (0.25, 0)])
+
+    def plays(audio, device):
+        start = time.monotonic()
+        while time.monotonic() - start < 1.0:
+            samples.append((time.monotonic() - start, mouth.running))
+            time.sleep(0.01)
+
+    monkeypatch.setattr(playback, "_play_blocking", plays)
+    await player_for(None, mouth, MouthConfig(delay_seconds=0))(wav)
+    assert mouth.events.count("start") == 2 and not mouth.running
+
+    def running_at(t):
+        return min(samples, key=lambda s: abs(s[0] - t))[1]
+
+    assert [running_at(t) for t in (0.05, 0.2, 0.42, 0.65, 0.9)] == [
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]
+
+
+async def test_words_style_stops_at_once_when_playback_fails_between_words(monkeypatch):
+    monkeypatch.delenv("WINSTON_WINDOWS_AUDIO_URL", raising=False)
+    mouth = MockMouth()
+
+    def fails(audio, device):
+        time.sleep(0.15)
+        raise SpeechError("speaker unplugged")
+
+    monkeypatch.setattr(playback, "_play_blocking", fails)
+    wav = bursts([(0.1, 1), (0.1, 0), (0.1, 1), (0.1, 0), (0.3, 1)])
+    with pytest.raises(SpeechError):
+        await player_for(None, mouth, MouthConfig(delay_seconds=0))(wav)
+    starts = mouth.events.count("start")
+    await asyncio.sleep(0.5)
+    assert mouth.events.count("start") == starts and not mouth.running  # No later pulses.
+
+
+def test_style_setting():
+    assert MouthConfig.from_env({}).style == "words"
+    assert MouthConfig.from_env({"WINSTON_MOUTH_STYLE": "continuous"}).style == "continuous"
+    with pytest.raises(ValueError):
+        MouthConfig.from_env({"WINSTON_MOUTH_STYLE": "dance"})

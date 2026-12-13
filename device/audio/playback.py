@@ -18,12 +18,13 @@ from dataclasses import dataclass
 
 from backend.speech.base import SpeechError
 from device.audio.devices import Device, default_rate
+from device.audio.lipsync import mouth_schedule
 from device.audio.mouth import (
     BRIDGE_DELAY_SECONDS,
     WATCHDOG_MARGIN_SECONDS,
     Mouth,
     MouthConfig,
-    moving,
+    following,
 )
 
 WINDOWS_AUDIO_URL_ENV = "WINSTON_WINDOWS_AUDIO_URL"
@@ -144,9 +145,10 @@ def player_for(
 ) -> Player:
     """A player for one speaker. With a mouth, the motor moves while the audio is heard (D-027).
 
-    The mouth starts after a short delay that matches when the sound actually comes out, and
-    stops when playback ends: both routes return only once the last sound has played. A
-    watchdog stops it after the audio's own length plus a margin, in case playback hangs.
+    The mouth follows the audio from a short delay that matches when the sound actually comes
+    out: in the "words" style it opens and closes with each syllable, in the "continuous" style
+    it runs until playback ends. It always stops when playback ends (both routes return only once
+    the last sound has played), and a watchdog stops it after the audio's length plus a margin.
 
     WINDOWS_AUDIO_URL_ENV, when set, sends the audio to a Windows computer on the private
     network instead (temporary developer bridge); the receiver answers only after playback ends.
@@ -160,7 +162,13 @@ def player_for(
         if delay is None:
             delay = BRIDGE_DELAY_SECONDS if url else 0.0
         limit = min(config.max_seconds, duration_seconds(audio) + WATCHDOG_MARGIN_SECONDS)
-        async with moving(mouth, limit, delay):
+        if mouth is None:
+            schedule = []
+        elif config.style == "words":
+            schedule = mouth_schedule(audio)  # Open and close with each syllable.
+        else:
+            schedule = [(0.0, limit)]  # Continuous: until playback ends.
+        async with following(mouth, schedule, limit, delay):
             if url:
                 await asyncio.to_thread(_post_wav, url, data, WINDOWS_TIMEOUT_SECONDS)
             else:

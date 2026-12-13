@@ -1,11 +1,13 @@
 """Winston's mouth motor: it runs while a reply plays and is stopped at every other time (D-027).
 
-The mouth is a DC motor and linkage on an L293D driver. Driving the motor forward makes the
-mouth open and close over and over, so "talking" is simply "motor on".
+The mouth is a DC motor and linkage on an L293D driver. In the default "words" style the motor
+is pulsed in time with the syllables of the reply (see device/audio/lipsync.py), so the mouth
+opens and closes like a real one; in the "continuous" style it simply runs while the reply plays.
 
 Off by default. Settings (environment variables):
 
     WINSTON_MOUTH_ENABLED        1/true/yes/on to move the mouth (default off)
+    WINSTON_MOUTH_STYLE          words (open and close with each syllable) or continuous
     WINSTON_MOUTH_CHANNEL        L293D channel the motor is wired to: 0, 1 or both (default 0)
     WINSTON_MOUTH_DUTY           enable duty cycle in percent, 1-100 (default 70)
     WINSTON_MOUTH_HZ             PWM frequency in Hz (default 1000)
@@ -80,6 +82,7 @@ class MouthConfig:
     hz: int = 1000
     delay_seconds: float | None = None  # None: chosen by the playback route.
     max_seconds: float = 60.0
+    style: str = "words"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> MouthConfig:
@@ -92,7 +95,10 @@ class MouthConfig:
             hz=int(env.get("WINSTON_MOUTH_HZ", "1000")),
             delay_seconds=float(delay) if delay else None,
             max_seconds=float(env.get("WINSTON_MOUTH_MAX_SECONDS", "60")),
+            style=env.get("WINSTON_MOUTH_STYLE", "words").strip().lower() or "words",
         )
+        if config.style not in {"words", "continuous"}:
+            raise ValueError("WINSTON_MOUTH_STYLE must be words or continuous")
         if not 1 <= config.duty <= 100:
             raise ValueError("WINSTON_MOUTH_DUTY must be between 1 and 100")
         if not 100 <= config.hz <= 20000:
@@ -235,26 +241,38 @@ def _start_safely(mouth: Mouth) -> None:
 
 
 @asynccontextmanager
-async def moving(
-    mouth: Mouth | None, max_seconds: float, delay: float = 0.0
+async def following(
+    mouth: Mouth | None, schedule: list[tuple[float, float]], max_seconds: float, delay: float = 0.0
 ) -> AsyncIterator[None]:
-    """Run the mouth from `delay` seconds until the block ends, never past `delay + max_seconds`.
+    """Open and close the mouth on `schedule` (seconds from when the sound is heard).
 
-    The motor stops when the block ends for any reason: success, an exception, a timeout or
-    cancellation, even if it is still waiting to start.
+    The sound is heard `delay` seconds after the block starts. Nothing runs past
+    `delay + max_seconds`, and the motor stops when the block ends for any reason: success, an
+    exception, a timeout or cancellation, even between two movements.
     """
     if mouth is None:
         yield
         return
     loop = asyncio.get_running_loop()
-    starter = loop.call_later(delay, _start_safely, mouth) if delay > 0 else None
-    if starter is None:
-        _start_safely(mouth)
-    watchdog = loop.call_later(delay + max_seconds, mouth.stop)
+    heard = loop.time() + delay
+    handles = []
+    for opens, closes in schedule:
+        if opens >= max_seconds:
+            break
+        if opens <= 0 and delay <= 0:
+            _start_safely(mouth)
+        else:
+            handles.append(loop.call_at(heard + opens, _start_safely, mouth))
+        handles.append(loop.call_at(heard + min(closes, max_seconds), mouth.stop))
+    handles.append(loop.call_at(heard + max_seconds, mouth.stop))  # Watchdog.
     try:
         yield
     finally:
-        if starter is not None:
-            starter.cancel()
-        watchdog.cancel()
+        for handle in handles:
+            handle.cancel()
         mouth.stop()
+
+
+def moving(mouth: Mouth | None, max_seconds: float, delay: float = 0.0):
+    """Run the mouth from `delay` seconds until the block ends, never past `delay + max_seconds`."""
+    return following(mouth, [(0.0, max_seconds)], max_seconds, delay)
