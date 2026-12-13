@@ -23,7 +23,9 @@ from backend.speech.base import SpeechError
 from backend.speech.groq_orpheus import split_for_speech
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-MAX_INPUT_CHARS = 300  # Shorter requests keep Orpheus 3B steady and fast.
+# Measured 2026-12-12: OpenRouter's Orpheus 3B stops after about 7 s of audio and drops the rest
+# of the text, mid-word. 70 characters is about 5 s of speech, safely under that.
+MAX_INPUT_CHARS = 70
 VOICES = ("tara", "leah", "jess", "leo", "dan", "mia", "zac")
 
 
@@ -51,6 +53,9 @@ class OpenRouterVoiceConfig:
     def from_env_if_set(cls, env: Mapping[str, str] = os.environ) -> "OpenRouterVoiceConfig | None":
         """The config when OPENROUTER_API_KEY is set; None means no OpenRouter backup voice."""
         return cls.from_env(env) if env.get("OPENROUTER_API_KEY") else None
+
+
+WAV_HEADER_BYTES = 44
 
 
 def pcm16_mono_wav(pcm: bytes, rate: int) -> bytes:
@@ -82,6 +87,10 @@ class OpenRouterOrpheus:
     @property
     def chunk_limit(self) -> int:
         return MAX_INPUT_CHARS
+
+    @property
+    def sample_rate(self) -> int:
+        return self._config.sample_rate
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -117,7 +126,9 @@ Player = Callable[[bytes], Awaitable[None]]
 
 class OpenRouterVoiceSpeaker:
     """Speaks text with OpenRouter Orpheus. All chunks are synthesized before any is played, so
-    a failure leaves nothing half-said and the next backup voice can say the whole reply."""
+    a failure leaves nothing half-said and the next backup voice can say the whole reply. The
+    chunks are joined into one clip, so sentences flow without gaps and the mouth follows the
+    whole reply."""
 
     def __init__(self, tts: OpenRouterOrpheus, player: Player) -> None:
         self._tts = tts
@@ -125,6 +136,6 @@ class OpenRouterVoiceSpeaker:
 
     async def speak(self, text: str) -> None:
         chunks = split_for_speech(text, self._tts.chunk_limit)
-        audio = await asyncio.gather(*(self._tts.synthesize(c) for c in chunks))
-        for wav in audio:
-            await self._player(wav)
+        clips = await asyncio.gather(*(self._tts.synthesize(c) for c in chunks))
+        pcm = b"".join(clip[WAV_HEADER_BYTES:] for clip in clips)
+        await self._player(pcm16_mono_wav(pcm, self._tts.sample_rate))

@@ -88,7 +88,7 @@ async def test_overlong_or_empty_input_is_refused_before_any_request():
     assert calls == []
 
 
-async def test_long_reply_is_split_synthesized_first_then_played_in_order():
+async def test_long_reply_is_split_synthesized_first_then_played_as_one_clip():
     inputs, played = [], []
 
     def handler(request):
@@ -102,7 +102,15 @@ async def test_long_reply_is_split_synthesized_first_then_played_in_order():
     await OpenRouterVoiceSpeaker(_tts(handler), player).speak(reply)
     assert " ".join(inputs).split() == reply.split()
     assert all(len(text) <= MAX_INPUT_CHARS for text in inputs)
-    assert len(played) == len(inputs) > 1
+    assert len(inputs) > 1
+    # One clip with every chunk's audio, in order: no gaps, and the mouth follows all of it.
+    [wav] = played
+    assert decode_wav(wav).pcm == PCM * len(inputs)
+
+
+def test_chunks_stay_short_enough_for_orpheus_3b():
+    """Longer requests were cut off after about 7 s of audio (measured 2026-12-12)."""
+    assert MAX_INPUT_CHARS <= 80
 
 
 async def test_one_failed_chunk_plays_nothing():
