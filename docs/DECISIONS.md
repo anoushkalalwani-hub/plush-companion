@@ -44,6 +44,7 @@ Owners are `TBD` until someone is assigned.
 | D-025 | Local Kokoro voice for Winston | Proposed: owner's choice, awaiting her sign-off | Anoushka Lalwani | — |
 | D-026 | Running the whole simulator on a Raspberry Pi, keys included **[safety]** | Proposed: owner's choice, exception to a project rule | Anoushka Lalwani | Before any child use |
 | D-027 | Mouth motor that moves while Winston speaks, and a temporary Windows audio bridge | Proposed: implemented for developer testing, awaiting owner sign-off | Anoushka Lalwani | Before any child use |
+| D-028 | OpenRouter Orpheus as Winston's backup voice when Groq's voice is refused **[safety]** | Proposed: implemented for adult developer testing, awaiting owner and teacher sign-off | Anoushka Lalwani | Before any child use |
 
 ---
 
@@ -436,3 +437,15 @@ Owners are `TBD` until someone is assigned.
   - `device/motor_diagnostic.py`: a bounded, supervised motor test with a read-only mode, a signals mode for metering with the motor battery disconnected, and a forced stop.
 - **Not changed:** the safety pipeline, the models, the voice and the microphone path. Only validated text or a predefined template is ever spoken, so the mouth only ever moves for those.
 - **Open for the owner:** whether a moving mouth is in scope; motor and battery ratings (the 70% duty at 1 kHz on 9 V comes from earlier testing, not from a rating); pull-down resistors on the L293D enable lines, so the motor stays off while the Pi boots or if it crashes.
+
+## D-028 — OpenRouter Orpheus as Winston's backup voice when Groq's voice is refused **[safety]**
+
+- **Status:** Proposed: implemented for adult developer testing; awaiting the owner's and teacher's sign-off
+- **PRD refs:** §9 (providers and privacy), D-003 (provider approval), D-023 (Groq voice)
+- **Context:** Groq's free tier caps Orpheus at 3,600 tokens a day (roughly 25 short replies). Past the cap every reply fell back to the robotic system voice, and the mouth did not move. Groq's paid tier was not available to sign up for on 2026-12-12. Troy is a Groq-only voice; OpenRouter serves the older Orpheus 3B with voices tara, leah, jess, leo, dan, mia and zac.
+- **What was built (agent-drafted, unreviewed):**
+  - `backend/speech/openrouter_orpheus.py`: an adapter for OpenRouter's speech API (`canopylabs/orpheus-3b-0.1-ft`, raw 24 kHz PCM wrapped as WAV). Requests ask OpenRouter for providers that do not collect data (`provider.data_collection: deny`). Errors carry status codes only, and the key never appears in a repr.
+  - Voice order in the simulator: Groq Troy, then OpenRouter (only when `OPENROUTER_API_KEY` is set), then the system voice. Each voice synthesizes the whole reply before playing, so a failure never leaves a reply half-said. The OpenRouter voice plays through the same player, so the mouth moves.
+  - `python -m device.simulator.voice_preview --openrouter` plays the greeting template in leo, dan and zac.
+- **Not changed:** the safety pipeline. Only validated text or a predefined template reaches either voice, and no vocal direction comes from generated text.
+- **Open for the owner and teacher:** whether OpenRouter (and the provider it routes to: DeepInfra or Together) is approved under D-003 for adult developer testing; whether to switch the main voice to OpenRouter (Troy would be lost) or keep it as a backup only; the backup voice choice.

@@ -39,6 +39,11 @@ from backend.speech.cartesia import CartesiaConfig, CartesiaSpeaker, CartesiaTTS
 from backend.speech.groq_orpheus import GroqOrpheus, GroqVoiceConfig, GroqVoiceSpeaker
 from backend.speech.groq_whisper import GroqSpeechConfig, GroqWhisper
 from backend.speech.kokoro_local import KokoroConfig, KokoroSpeaker, KokoroTTS
+from backend.speech.openrouter_orpheus import (
+    OpenRouterOrpheus,
+    OpenRouterVoiceConfig,
+    OpenRouterVoiceSpeaker,
+)
 from device.audio.cues import play_thinking_cue
 from device.audio.devices import device_from_text, list_devices
 from device.audio.microphone import pcm_to_wav, record_until_enter
@@ -132,6 +137,7 @@ async def _chat(args: argparse.Namespace) -> int:
         voice=args.voice if args.speaker == "system" else None, rate=args.rate
     )
     tts: GroqOrpheus | CartesiaTTS | None = None
+    backup_tts: OpenRouterOrpheus | None = None
     if kokoro:
         if args.voice:
             kokoro = replace(kokoro, voice=args.voice)
@@ -155,7 +161,21 @@ async def _chat(args: argparse.Namespace) -> int:
         if args.voice:
             voice = replace(voice, voice=args.voice)
         tts = GroqOrpheus(voice)
-        speaker = FallbackSpeaker(GroqVoiceSpeaker(tts, player=speech_play), system_voice)
+        backup = system_voice
+        try:
+            openrouter = OpenRouterVoiceConfig.from_env_if_set()
+        except ValueError as exc:
+            print(f"OpenRouter backup voice off ({exc}).", file=sys.stderr)
+            openrouter = None
+        if openrouter:
+            # When Groq refuses (e.g. its daily limit), a similar Orpheus voice says the reply
+            # and the mouth still moves (D-028). The system voice stays the last resort.
+            backup_tts = OpenRouterOrpheus(openrouter)
+            backup = FallbackSpeaker(
+                OpenRouterVoiceSpeaker(backup_tts, player=speech_play), system_voice
+            )
+            print(f"Backup voice: OpenRouter Orpheus {openrouter.voice}.")
+        speaker = FallbackSpeaker(GroqVoiceSpeaker(tts, player=speech_play), backup)
     else:
         speaker = system_voice
     session = sessions.create(device_id=DEVICE_ID)
@@ -196,6 +216,8 @@ async def _chat(args: argparse.Namespace) -> int:
             await stt.aclose()
         if tts:
             await tts.aclose()
+        if backup_tts:
+            await backup_tts.aclose()
     print("Bye!")
     return 0
 
