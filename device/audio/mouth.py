@@ -10,6 +10,8 @@ Off by default. Settings (environment variables):
     WINSTON_MOUTH_STYLE          words (open and close with each syllable) or continuous
     WINSTON_MOUTH_CHANNEL        L293D channel the motor is wired to: 0, 1 or both (default 0)
     WINSTON_MOUTH_DUTY           enable duty cycle in percent, 1-100 (default 70)
+    WINSTON_MOUTH_KICK_SECONDS   each movement starts at full power for this long, to get the
+                                 motor moving from a standstill (default 0.08; 0 turns it off)
     WINSTON_MOUTH_HZ             PWM frequency in Hz (default 1000)
     WINSTON_MOUTH_DELAY_SECONDS  wait before moving, to match when sound is heard (default
                                  0.45 with the Windows audio bridge, 0 on the Pi's own speaker)
@@ -83,6 +85,7 @@ class MouthConfig:
     delay_seconds: float | None = None  # None: chosen by the playback route.
     max_seconds: float = 60.0
     style: str = "words"
+    kick_seconds: float = 0.08
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> MouthConfig:
@@ -96,7 +99,10 @@ class MouthConfig:
             delay_seconds=float(delay) if delay else None,
             max_seconds=float(env.get("WINSTON_MOUTH_MAX_SECONDS", "60")),
             style=env.get("WINSTON_MOUTH_STYLE", "words").strip().lower() or "words",
+            kick_seconds=float(env.get("WINSTON_MOUTH_KICK_SECONDS", "0.08")),
         )
+        if not 0 <= config.kick_seconds <= 0.5:
+            raise ValueError("WINSTON_MOUTH_KICK_SECONDS must be between 0 and 0.5")
         if config.style not in {"words", "continuous"}:
             raise ValueError("WINSTON_MOUTH_STYLE must be words or continuous")
         if not 1 <= config.duty <= 100:
@@ -140,6 +146,9 @@ class L293DMouth:
 
     def __init__(self, config: MouthConfig, hardware: Callable = _default_hardware) -> None:
         self._duty = config.duty
+        self._kick_seconds = config.kick_seconds
+        self._pulse = 0  # Counts movements, so a late kick timer never touches a newer one.
+        self._kick_timer: threading.Timer | None = None
         self._lock = threading.Lock()
         self._closed = False
         self._running = False
@@ -164,10 +173,24 @@ class L293DMouth:
             if self._closed or self._running:
                 return
             self._running = True
+            self._pulse += 1
+            kick = self._kick_seconds > 0 and self._duty < 100
             for fwd, rev, pwm in self._channels:
                 rev.off()
                 fwd.on()
-                pwm.change_duty_cycle(self._duty)
+                pwm.change_duty_cycle(100 if kick else self._duty)
+            if kick:
+                self._kick_timer = threading.Timer(
+                    self._kick_seconds, self._end_kick, args=(self._pulse,)
+                )
+                self._kick_timer.daemon = True
+                self._kick_timer.start()
+
+    def _end_kick(self, pulse: int) -> None:
+        with self._lock:
+            if self._running and pulse == self._pulse:
+                for _, _, pwm in self._channels:
+                    _quietly(lambda pwm=pwm: pwm.change_duty_cycle(self._duty))
 
     def stop(self) -> None:
         with self._lock:
@@ -187,6 +210,9 @@ class L293DMouth:
     def _off(self) -> None:
         # Enable to 0 first: that alone stops the motor, whatever the direction pins do.
         self._running = False
+        if self._kick_timer is not None:
+            self._kick_timer.cancel()
+            self._kick_timer = None
         for fwd, rev, pwm in self._channels:
             _quietly(lambda pwm=pwm: pwm.change_duty_cycle(0))
             _quietly(fwd.off)

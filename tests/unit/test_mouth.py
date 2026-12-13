@@ -381,7 +381,7 @@ def test_l293d_mouth_drives_the_right_pins(channel, pins):
     assert (board["fwd"].gpio, board["rev"].gpio, board["pwm"].channel) == pins
     assert board["pwm"].duty == 0  # Off from the first moment.
     mouth.start()
-    assert board["fwd"].value and not board["rev"].value and board["pwm"].duty == 70
+    assert board["fwd"].value and not board["rev"].value and board["pwm"].duty == 100  # Kick.
     mouth.stop()
     assert board["pwm"].duty == 0 and not board["fwd"].value
     mouth.close()
@@ -394,7 +394,7 @@ def test_both_channels_move_and_stop_together():
     boards = []
     mouth = L293DMouth(MouthConfig(enabled=True, channels=(0, 1)), fake_board(boards))
     mouth.start()
-    assert [b["pwm"].duty for b in boards] == [70, 70]
+    assert [b["pwm"].duty for b in boards] == [100, 100]  # Both kick together.
     mouth.stop()
     assert [b["pwm"].duty for b in boards] == [0, 0]
     mouth.close()
@@ -517,3 +517,31 @@ def test_style_setting():
     assert MouthConfig.from_env({"WINSTON_MOUTH_STYLE": "continuous"}).style == "continuous"
     with pytest.raises(ValueError):
         MouthConfig.from_env({"WINSTON_MOUTH_STYLE": "dance"})
+
+
+def test_each_movement_starts_with_a_full_power_kick():
+    boards = []
+    mouth = L293DMouth(MouthConfig(enabled=True, duty=70, kick_seconds=0.05), fake_board(boards))
+    mouth.start()
+    assert boards[0]["pwm"].duty == 100  # Kick to break the motor free.
+    time.sleep(0.15)
+    assert boards[0]["pwm"].duty == 70  # Then the normal speed.
+    mouth.close()
+
+
+def test_a_late_kick_timer_never_restarts_a_stopped_motor():
+    boards = []
+    mouth = L293DMouth(MouthConfig(enabled=True, duty=70, kick_seconds=0.05), fake_board(boards))
+    mouth.start()
+    mouth.stop()
+    time.sleep(0.15)
+    assert boards[0]["pwm"].duty == 0
+    mouth.close()
+
+
+def test_no_kick_when_turned_off():
+    boards = []
+    mouth = L293DMouth(MouthConfig(enabled=True, duty=70, kick_seconds=0), fake_board(boards))
+    mouth.start()
+    assert boards[0]["pwm"].duty == 70
+    mouth.close()

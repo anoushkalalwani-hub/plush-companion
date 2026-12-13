@@ -3,7 +3,8 @@
 The whole reply is synthesized before it plays, so its loudness envelope can be read first and
 turned into a schedule of mouth movements: open when a syllable gets loud, close in the quiet
 gaps between words and at the dips between syllables. Long sounds are chopped so the mouth keeps
-moving. Minimum open and closed times keep each movement long enough for the motor to show it.
+moving. Minimum open and closed times keep each movement long enough for the motor to show it
+(tuned on the real plush: shorter pulses were too weak to move the mouth).
 
 Only loudness is read: no words, nothing stored.
 """
@@ -28,9 +29,9 @@ class LipSyncSettings:
     open_ratio: float = 0.35  # Open above this share of the reply's loud level.
     close_ratio: float = 0.2  # Close below this share.
     dip_ratio: float = 0.55  # Close at a dip below this share of the syllable's peak.
-    min_open: float = 0.1
-    min_closed: float = 0.08
-    max_open: float = 0.3
+    min_open: float = 0.15
+    min_closed: float = 0.1
+    max_open: float = 0.4
     floor: float = 300.0  # Below this RMS (of 32767) everything counts as silence.
 
 
