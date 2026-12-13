@@ -43,7 +43,7 @@ class MockMouth:
 
 async def test_mouth_runs_only_inside_the_block():
     mouth = MockMouth()
-    async with moving(mouth, run_for=5):
+    async with moving(mouth, max_seconds=5):
         assert mouth.running
     assert not mouth.running and mouth.events == ["start", "stop"]
 
@@ -51,7 +51,7 @@ async def test_mouth_runs_only_inside_the_block():
 async def test_mouth_stops_when_playback_raises():
     mouth = MockMouth()
     with pytest.raises(SpeechError):
-        async with moving(mouth, run_for=5):
+        async with moving(mouth, max_seconds=5):
             raise SpeechError("speaker refused the audio")
     assert not mouth.running
 
@@ -61,7 +61,7 @@ async def test_mouth_stops_when_playback_is_cancelled():
     started = asyncio.Event()
 
     async def speak():
-        async with moving(mouth, run_for=5):
+        async with moving(mouth, max_seconds=5):
             started.set()
             await asyncio.sleep(10)
 
@@ -76,14 +76,14 @@ async def test_mouth_stops_when_playback_is_cancelled():
 
 async def test_watchdog_stops_the_mouth_even_if_playback_hangs():
     mouth = MockMouth()
-    async with moving(mouth, run_for=0.05):
+    async with moving(mouth, max_seconds=0.05):
         await asyncio.sleep(0.2)
         assert not mouth.running  # Stopped by the watchdog while still "playing".
 
 
 async def test_motor_fault_does_not_silence_the_reply(capsys):
     mouth, played = MockMouth(fail_start=True), []
-    async with moving(mouth, run_for=5):
+    async with moving(mouth, max_seconds=5):
         played.append(True)
     assert played == [True] and mouth.events[-1] == "stop"
     assert "failed to start" in capsys.readouterr().err
@@ -128,20 +128,33 @@ async def test_bad_audio_never_moves_the_mouth():
     assert mouth.events == []
 
 
-async def test_mouth_runs_for_the_length_of_the_reply_not_the_request(monkeypatch):
-    """A 0.1 s reply whose playback takes longer stops the mouth after about 0.1 s."""
+async def test_mouth_keeps_moving_until_playback_really_ends(monkeypatch):
+    """Playback that runs a little past the audio's length keeps the mouth moving to the end."""
     monkeypatch.delenv("WINSTON_WINDOWS_AUDIO_URL", raising=False)
     mouth, seen = MockMouth(), []
 
-    def slow(audio, device):
-        time.sleep(0.05)
-        seen.append(mouth.running)
-        time.sleep(0.35)
+    def plays_late(audio, device):
+        time.sleep(0.3)  # Longer than the 0.1 s of audio, within the watchdog margin.
         seen.append(mouth.running)
 
-    monkeypatch.setattr(playback, "_play_blocking", slow)
+    monkeypatch.setattr(playback, "_play_blocking", plays_late)
     await player_for(None, mouth)(synthetic_wav(0.1))
-    assert seen == [True, False]
+    assert seen == [True] and not mouth.running
+
+
+async def test_watchdog_follows_the_length_of_the_reply(monkeypatch):
+    """A 0.1 s reply whose playback hangs stops the mouth after about 0.1 s plus the margin."""
+    monkeypatch.delenv("WINSTON_WINDOWS_AUDIO_URL", raising=False)
+    monkeypatch.setattr(playback, "WATCHDOG_MARGIN_SECONDS", 0.05)
+    mouth, seen = MockMouth(), []
+
+    def hangs(audio, device):
+        time.sleep(0.4)
+        seen.append(mouth.running)
+
+    monkeypatch.setattr(playback, "_play_blocking", hangs)
+    await player_for(None, mouth)(synthetic_wav(0.1))
+    assert seen == [False]
 
 
 async def test_mouth_waits_for_the_delay_before_moving(monkeypatch):
@@ -162,7 +175,7 @@ async def test_cancelled_during_the_delay_the_mouth_never_moves():
     mouth = MockMouth()
 
     async def speak():
-        async with moving(mouth, run_for=5, delay=0.2):
+        async with moving(mouth, max_seconds=5, delay=0.2):
             await asyncio.sleep(10)
 
     task = asyncio.create_task(speak())

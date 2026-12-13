@@ -10,14 +10,15 @@ Off by default. Settings (environment variables):
     WINSTON_MOUTH_DUTY           enable duty cycle in percent, 1-100 (default 70)
     WINSTON_MOUTH_HZ             PWM frequency in Hz (default 1000)
     WINSTON_MOUTH_DELAY_SECONDS  wait before moving, to match when sound is heard (default
-                                 0.25 with the Windows audio bridge, 0 on the Pi's own speaker)
+                                 0.45 with the Windows audio bridge, 0 on the Pi's own speaker)
     WINSTON_MOUTH_MAX_SECONDS    longest the motor may run for one reply (default 60)
 
 Channel 0 is GPIO22/GPIO23 with hardware PWM0 on GPIO18; channel 1 is GPIO24/GPIO25 with PWM1 on
 GPIO19 (needs dtoverlay=pwm-2chan). `python -m device.motor_diagnostic` tests the wiring.
 
-The motor runs for the length of the reply's audio, and is stopped earlier if playback ends,
-fails, times out or is cancelled; when the program exits; and on SIGTERM or SIGHUP. A SIGKILL or
+The motor stops when playback really ends (both players return only once the last sound has
+played), or if it fails, times out or is cancelled; by a watchdog after the reply's own length
+plus a margin; when the program exits; and on SIGTERM or SIGHUP. A SIGKILL or
 a crash of the Pi cannot be caught: `python -m device.motor_diagnostic stop` turns it off. If the
 motor hardware cannot be opened, a warning is printed and Winston talks without it.
 """
@@ -38,7 +39,9 @@ from typing import Protocol
 # channel -> (forward GPIO, reverse GPIO, hardware PWM channel)
 CHANNEL_PINS = {0: (22, 23, 0), 1: (24, 25, 1)}
 PWM_CHIP = 0
-BRIDGE_DELAY_SECONDS = 0.25
+# Measured on the Windows bridge: upload plus Windows output latency comes to about 0.45 s.
+BRIDGE_DELAY_SECONDS = 0.45
+WATCHDOG_MARGIN_SECONDS = 1.5
 
 
 class Mouth(Protocol):
@@ -232,8 +235,10 @@ def _start_safely(mouth: Mouth) -> None:
 
 
 @asynccontextmanager
-async def moving(mouth: Mouth | None, run_for: float, delay: float = 0.0) -> AsyncIterator[None]:
-    """Run the mouth from `delay` until `delay + run_for` seconds, or until the block ends.
+async def moving(
+    mouth: Mouth | None, max_seconds: float, delay: float = 0.0
+) -> AsyncIterator[None]:
+    """Run the mouth from `delay` seconds until the block ends, never past `delay + max_seconds`.
 
     The motor stops when the block ends for any reason: success, an exception, a timeout or
     cancellation, even if it is still waiting to start.
@@ -245,11 +250,11 @@ async def moving(mouth: Mouth | None, run_for: float, delay: float = 0.0) -> Asy
     starter = loop.call_later(delay, _start_safely, mouth) if delay > 0 else None
     if starter is None:
         _start_safely(mouth)
-    stopper = loop.call_later(delay + run_for, mouth.stop)
+    watchdog = loop.call_later(delay + max_seconds, mouth.stop)
     try:
         yield
     finally:
         if starter is not None:
             starter.cancel()
-        stopper.cancel()
+        watchdog.cancel()
         mouth.stop()
