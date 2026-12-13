@@ -545,3 +545,24 @@ def test_no_kick_when_turned_off():
     mouth.start()
     assert boards[0]["pwm"].duty == 70
     mouth.close()
+
+
+def test_movement_length_settings():
+    config = MouthConfig.from_env(
+        {"WINSTON_MOUTH_MIN_OPEN_SECONDS": "0.3", "WINSTON_MOUTH_MAX_OPEN_SECONDS": "0.6"}
+    )
+    assert (config.min_open, config.max_open, config.min_closed) == (0.3, 0.6, 0.1)
+    with pytest.raises(ValueError):
+        MouthConfig.from_env({"WINSTON_MOUTH_MIN_OPEN_SECONDS": "0.8"})  # Above the max.
+
+
+async def test_longer_movement_settings_reach_the_schedule(monkeypatch):
+    monkeypatch.delenv("WINSTON_WINDOWS_AUDIO_URL", raising=False)
+    monkeypatch.setattr(playback, "_play_blocking", lambda audio, device: time.sleep(0.05))
+    seen = []
+    monkeypatch.setattr(
+        playback, "mouth_schedule", lambda audio, settings: seen.append(settings) or []
+    )
+    config = MouthConfig(min_open=0.3, max_open=0.6, min_closed=0.2)
+    await player_for(None, MockMouth(), config)(synthetic_wav(0.1))
+    assert (seen[0].min_open, seen[0].max_open, seen[0].min_closed) == (0.3, 0.6, 0.2)

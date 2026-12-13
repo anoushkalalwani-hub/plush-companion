@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 from backend.speech.base import SpeechError
 from device.audio.devices import Device, default_rate
-from device.audio.lipsync import mouth_schedule
+from device.audio.lipsync import LipSyncSettings, mouth_schedule
 from device.audio.mouth import (
     BRIDGE_DELAY_SECONDS,
     WATCHDOG_MARGIN_SECONDS,
@@ -165,7 +165,15 @@ def player_for(
         if mouth is None:
             schedule = []
         elif config.style == "words":
-            schedule = mouth_schedule(audio)  # Open and close with each syllable.
+            # Open and close with each syllable.
+            schedule = mouth_schedule(
+                audio,
+                LipSyncSettings(
+                    min_open=config.min_open,
+                    min_closed=config.min_closed,
+                    max_open=config.max_open,
+                ),
+            )
         else:
             schedule = [(0.0, limit)]  # Continuous: until playback ends.
         async with following(mouth, schedule, limit, delay):

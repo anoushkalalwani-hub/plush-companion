@@ -12,6 +12,9 @@ Off by default. Settings (environment variables):
     WINSTON_MOUTH_DUTY           enable duty cycle in percent, 1-100 (default 70)
     WINSTON_MOUTH_KICK_SECONDS   each movement starts at full power for this long, to get the
                                  motor moving from a standstill (default 0.08; 0 turns it off)
+    WINSTON_MOUTH_MIN_OPEN_SECONDS / _MAX_OPEN_SECONDS / _MIN_CLOSED_SECONDS
+                                 words style: how long each movement lasts (defaults 0.15, 0.4
+                                 and 0.1); raise them if the motor runs but the mouth barely moves
     WINSTON_MOUTH_HZ             PWM frequency in Hz (default 1000)
     WINSTON_MOUTH_DELAY_SECONDS  wait before moving, to match when sound is heard (default
                                  0.45 with the Windows audio bridge, 0 on the Pi's own speaker)
@@ -86,6 +89,10 @@ class MouthConfig:
     max_seconds: float = 60.0
     style: str = "words"
     kick_seconds: float = 0.08
+    # Words style: how long each movement lasts. Longer is clearer on a stiff or slack linkage.
+    min_open: float = 0.15
+    min_closed: float = 0.1
+    max_open: float = 0.4
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> MouthConfig:
@@ -100,7 +107,17 @@ class MouthConfig:
             max_seconds=float(env.get("WINSTON_MOUTH_MAX_SECONDS", "60")),
             style=env.get("WINSTON_MOUTH_STYLE", "words").strip().lower() or "words",
             kick_seconds=float(env.get("WINSTON_MOUTH_KICK_SECONDS", "0.08")),
+            min_open=float(env.get("WINSTON_MOUTH_MIN_OPEN_SECONDS", "0.15")),
+            min_closed=float(env.get("WINSTON_MOUTH_MIN_CLOSED_SECONDS", "0.1")),
+            max_open=float(env.get("WINSTON_MOUTH_MAX_OPEN_SECONDS", "0.4")),
         )
+        if not 0.05 <= config.min_open <= config.max_open <= 2:
+            raise ValueError(
+                "WINSTON_MOUTH_MIN_OPEN_SECONDS and _MAX_OPEN_SECONDS must satisfy "
+                "0.05 <= min <= max <= 2"
+            )
+        if not 0.05 <= config.min_closed <= 2:
+            raise ValueError("WINSTON_MOUTH_MIN_CLOSED_SECONDS must be between 0.05 and 2")
         if not 0 <= config.kick_seconds <= 0.5:
             raise ValueError("WINSTON_MOUTH_KICK_SECONDS must be between 0 and 0.5")
         if config.style not in {"words", "continuous"}:
