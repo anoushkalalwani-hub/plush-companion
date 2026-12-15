@@ -45,6 +45,7 @@ Owners are `TBD` until someone is assigned.
 | D-026 | Running the whole simulator on a Raspberry Pi, keys included **[safety]** | Proposed: owner's choice, exception to a project rule | Anoushka Lalwani | Before any child use |
 | D-027 | Mouth motor that moves while Winston speaks, and a temporary Windows audio bridge | Proposed: implemented for developer testing, awaiting owner sign-off | Anoushka Lalwani | Before any child use |
 | D-028 | OpenRouter Orpheus as Winston's backup voice when Groq's voice is refused **[safety]** | Proposed: implemented for adult developer testing, awaiting owner and teacher sign-off | Anoushka Lalwani | Before any child use |
+| D-029 | Push-to-talk button on the plush (hold to talk, let go to send) | Proposed: implemented for adult developer testing, awaiting owner sign-off | Anoushka Lalwani | Before any child use |
 
 ---
 
@@ -450,3 +451,15 @@ Owners are `TBD` until someone is assigned.
   - `python -m device.simulator.voice_preview --openrouter` plays the greeting template in leo, dan and zac.
 - **Not changed:** the safety pipeline. Only validated text or a predefined template reaches either voice, and no vocal direction comes from generated text.
 - **Open for the owner and teacher:** whether OpenRouter (and the provider it routes to: DeepInfra or Together) is approved under D-003 for adult developer testing; whether to switch the main voice to OpenRouter (Troy would be lost) or keep it as a backup only; the backup voice choice.
+
+## D-029 — Push-to-talk button on the plush (hold to talk, let go to send)
+
+- **Status:** Proposed: implemented for adult developer testing; awaiting the owner's sign-off
+- **PRD refs:** push-to-talk input and a physical interaction button (PRD device requirements: push-to-talk before any wake word); the push-to-talk recommendation in this file
+- **Context:** The simulator listened from Enter to Enter on a keyboard. The plush came with a momentary button, so a question can start from the toy itself.
+- **What was built (agent-drafted, unreviewed):**
+  - `device/controls/button.py`: a button between a GPIO pin (`WINSTON_BUTTON_PIN`, default GPIO17, header pin 11) and ground, using the Pi's internal pull-up. The pin is read by polling, so no wait can hang the program; a release must last 80 ms to count, so contact bounce never cuts a question short. Motor pins are refused.
+  - `python -m device.simulator --button`: the microphone records only while the button is held (at most 15 s, as before). A press shorter than 0.4 s is ignored and nothing is sent. Holding the button through a reply does not start a new turn: it must be let go and pressed again.
+  - `device/audio/microphone.py`: `record_until(wait)` generalises `record_until_enter`; audio still stays in memory only.
+- **Not changed:** the safety pipeline, the models, the voice, the mouth. The button only replaces the Enter key.
+- **Open for the owner:** whether this button is the product's interaction button; an LED that shows when the microphone is listening; the physical mute switch, which is still not built.

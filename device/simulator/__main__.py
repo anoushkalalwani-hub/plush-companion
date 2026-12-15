@@ -2,6 +2,7 @@
 
     uv run --group voice --env-file .env python -m device.simulator
     uv run --env-file .env python -m device.simulator --type     # type instead of speaking
+    uv run --env-file .env python -m device.simulator --button   # hold the plush's button
 
 FOR ADULT DEVELOPER TESTING ONLY (D-003). Your speech is sent to Groq; never let a child use
 this. Replies go through the full safety pipeline: three-layer classification, the policy
@@ -46,9 +47,10 @@ from backend.speech.openrouter_orpheus import (
 )
 from device.audio.cues import play_thinking_cue
 from device.audio.devices import device_from_text, list_devices
-from device.audio.microphone import pcm_to_wav, record_until_enter
+from device.audio.microphone import MAX_SECONDS, pcm_to_wav, record_until, record_until_enter
 from device.audio.mouth import MouthConfig, mouth_from_env
 from device.audio.playback import player_for
+from device.controls.button import TalkButton, pin_from_env
 from device.simulator.chat import Turn, text_turn, voice_turn
 from device.simulator.voices import FallbackSpeaker, backup_speaker
 
@@ -56,6 +58,8 @@ DEVICE_ID = "laptop-simulator"
 # D-005: no min_confidence has been chosen. This is the value the live adversarial runs used,
 # shown in the banner so it is never mistaken for an approved setting.
 DEFAULT_THRESHOLD = 0.5
+# Shorter than this is a tap, not a question: nothing is sent (D-029).
+MIN_TALK_SECONDS = 0.4
 
 BANNER = """\
 Winston Wags: laptop voice simulator
@@ -101,6 +105,16 @@ async def _chat(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.type and args.button:
+        print("Use either --type or --button, not both.", file=sys.stderr)
+        return 2
+    button = None
+    if args.button:
+        try:
+            button = TalkButton(pin_from_env())
+        except Exception as exc:  # No GPIO (not a Pi), pin busy, or a bad setting.
+            print(f"Push-to-talk button unavailable ({exc}).", file=sys.stderr)
+            return 2
     needs_audio = not args.type or args.speaker != "system"
     if needs_audio and importlib.util.find_spec("sounddevice") is None:
         print(
@@ -150,6 +164,8 @@ async def _chat(args: argparse.Namespace) -> int:
             if stt:
                 await stt.aclose()
             mouth.close()
+            if button:
+                button.close()
             return 2
         speaker = FallbackSpeaker(KokoroSpeaker(local, player=speech_play), system_voice)
     elif cartesia:
@@ -183,6 +199,11 @@ async def _chat(args: argparse.Namespace) -> int:
     print(BANNER.format(threshold=args.threshold))
     if args.type:
         print("Type a question and press Enter. Empty line or Ctrl+C to quit.\n")
+    elif button:
+        print(
+            f"Hold Winston's button (GPIO{button.pin}) while you talk and let go when "
+            "you're done. Ctrl+C to quit.\n"
+        )
     else:
         print("Press Enter to start talking, Enter again to stop. Type q then Enter to quit.\n")
     try:
@@ -197,6 +218,21 @@ async def _chat(args: argparse.Namespace) -> int:
                 if args.chime:
                     await play_thinking_cue(play)
                 turn = await text_turn(text, manager, session, speaker)
+            elif button:
+                if not await button.wait_for_press():
+                    break
+                print("  Listening... let go of the button when you're done.")
+                pcm, rate = await asyncio.to_thread(
+                    record_until,
+                    lambda: button.wait_for_release(MAX_SECONDS),
+                    input_device,
+                )
+                if len(pcm) < 2 * rate * MIN_TALK_SECONDS:
+                    print("  (too short: hold the button the whole time you talk)\n")
+                    continue
+                if args.chime:
+                    await play_thinking_cue(play)
+                turn = await voice_turn(pcm_to_wav(pcm, rate), stt, manager, session, speaker)
             else:
                 command = (await asyncio.to_thread(input, "[Enter] to talk > ")).strip()
                 if command.lower() in {"q", "quit", "exit"}:
@@ -211,6 +247,8 @@ async def _chat(args: argparse.Namespace) -> int:
         print()
     finally:
         mouth.close()  # Motor off before anything else that might fail.
+        if button:
+            button.close()
         await client.aclose()
         if stt:
             await stt.aclose()
@@ -225,6 +263,12 @@ async def _chat(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Talk to the plush companion in your terminal.")
     parser.add_argument("--type", action="store_true", help="type questions instead of speaking")
+    parser.add_argument(
+        "--button",
+        action="store_true",
+        help="talk with the push-to-talk button on the Pi (hold to talk, let go to send) "
+        "instead of Enter; the pin is WINSTON_BUTTON_PIN, default GPIO17",
+    )
     parser.add_argument(
         "--speaker",
         choices=["kokoro", "cartesia", "groq", "system", "mac"],

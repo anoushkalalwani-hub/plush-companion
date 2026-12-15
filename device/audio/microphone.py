@@ -6,6 +6,7 @@ and never written to disk.
 
 import sys
 import wave
+from collections.abc import Callable
 from io import BytesIO
 
 SAMPLE_RATE = 16000  # Whisper resamples to 16 kHz anyway.
@@ -24,7 +25,16 @@ def pcm_to_wav(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
 
 
 def record_until_enter(device=None, max_seconds: float = MAX_SECONDS) -> tuple[bytes, int]:
-    """Record 16-bit mono PCM until the user presses Enter; return (pcm, sample_rate).
+    """Record 16-bit mono PCM until the user presses Enter; return (pcm, sample_rate)."""
+    return record_until(sys.stdin.readline, device, max_seconds)
+
+
+def record_until(
+    wait: Callable[[], object], device=None, max_seconds: float = MAX_SECONDS
+) -> tuple[bytes, int]:
+    """Record 16-bit mono PCM until wait() returns; return (pcm, sample_rate).
+
+    wait is Enter on the keyboard, or the push-to-talk button being let go (D-029).
 
     Records at the microphone's preferred rate, which USB microphones always support; Whisper
     accepts any rate. Audio past max_seconds is dropped.
@@ -48,7 +58,7 @@ def record_until_enter(device=None, max_seconds: float = MAX_SECONDS) -> tuple[b
     with sounddevice.RawInputStream(
         samplerate=sample_rate, channels=1, dtype="int16", device=device, callback=on_audio
     ):
-        sys.stdin.readline()
+        wait()
     if size >= limit:
         print(f"  (stopped listening after {max_seconds:.0f} seconds)")
     return b"".join(chunks), sample_rate
