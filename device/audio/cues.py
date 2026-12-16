@@ -27,6 +27,38 @@ def thinking_tone_wav() -> bytes:
     return pcm_to_wav(samples.tobytes(), TONE_RATE)
 
 
+CUE_RATE = 48000  # The USB speaker's own rate: nothing to resample before a cue plays.
+
+
+def _notes(notes: tuple[float, ...], seconds: float = 0.07) -> bytes:
+    samples = array("h")
+    for frequency in notes:
+        count = int(CUE_RATE * seconds)
+        for i in range(count):
+            fade = min(1.0, i / 480, (count - i) / 480)  # Short fades avoid clicks.
+            value = math.sin(2 * math.pi * frequency * i / CUE_RATE)
+            samples.append(int(value * fade * 7000))
+    return pcm_to_wav(samples.tobytes(), CUE_RATE)
+
+
+def listen_start_wav() -> bytes:
+    """Rising blip: the button is held and Winston is listening (D-029)."""
+    return _notes((660.0, 990.0))
+
+
+def listen_stop_wav() -> bytes:
+    """Falling blip: the button was let go and Winston has stopped listening (D-029)."""
+    return _notes((990.0, 660.0))
+
+
+async def play_cue(player: Callable[[bytes], Awaitable[None]], wav: bytes) -> None:
+    """Play a cue and wait for it to finish; never raises."""
+    try:
+        await player(wav)
+    except Exception:
+        pass
+
+
 async def play_thinking_cue(player: Callable[[bytes], Awaitable[None]]) -> None:
     """Start the chime and return immediately; never raises."""
 

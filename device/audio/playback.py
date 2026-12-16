@@ -1,7 +1,8 @@
 """Play WAV audio from memory on the chosen speaker (D-022, D-026). Nothing is written to disk.
 
 USB speakers often accept only 44.1 or 48 kHz. If the speaker refuses the audio's own rate, the
-audio is resampled to the speaker's preferred rate and played again.
+audio is resampled to the speaker's preferred rate before playback starts, so the mouth only
+starts moving once the sound is ready to play.
 
 For adult developer testing, WINSTON_WINDOWS_AUDIO_URL can send the audio to a Windows computer
 on the private network instead of the Pi's own speaker (temporary bridge, D-027).
@@ -67,9 +68,32 @@ def decode_wav(data: bytes) -> Audio:
 
 
 def resample_pcm16(pcm: bytes, channels: int, src_rate: int, dst_rate: int) -> bytes:
-    """Linear-interpolation resampling of interleaved 16-bit PCM."""
+    """Linear-interpolation resampling of interleaved 16-bit PCM.
+
+    Uses numpy when it is installed (about 100 times faster on a Pi 3: a pure-Python pass over
+    8 s of speech takes about 3 s there), and the same arithmetic in pure Python otherwise.
+    """
     if src_rate == dst_rate:
         return pcm
+    try:
+        import numpy
+    except ImportError:
+        return _resample_pure(pcm, channels, src_rate, dst_rate)
+    usable = len(pcm) - len(pcm) % (2 * channels)
+    samples = numpy.frombuffer(pcm[:usable], dtype="<i2").reshape(-1, channels)
+    frames = samples.shape[0]
+    if frames == 0:
+        return b""
+    out_frames = max(1, round(frames * dst_rate / src_rate))
+    positions = numpy.arange(out_frames) * (src_rate / dst_rate)
+    source = numpy.arange(frames)
+    out = numpy.empty((out_frames, channels), dtype=numpy.float64)
+    for c in range(channels):
+        out[:, c] = numpy.interp(positions, source, samples[:, c])
+    return numpy.rint(out).astype("<i2").tobytes()
+
+
+def _resample_pure(pcm: bytes, channels: int, src_rate: int, dst_rate: int) -> bytes:
     samples = array("h")
     samples.frombytes(pcm[: len(pcm) - len(pcm) % (2 * channels)])
     frames = len(samples) // channels
@@ -111,6 +135,34 @@ def _play_blocking(audio: Audio, device: Device) -> None:
             play(resample_pcm16(audio.pcm, audio.channels, audio.sample_rate, rate), rate)
         except sounddevice.PortAudioError:
             raise SpeechError("speaker refused the audio") from None
+
+
+def ready_for_speaker(audio: Audio, device: Device) -> Audio:
+    """The audio at a rate the local speaker accepts, resampled now if it has to be.
+
+    Done before the mouth starts so it never moves while the audio is still being prepared.
+    If the speaker cannot be asked, the audio is returned unchanged and _play_blocking still
+    resamples on refusal.
+    """
+    try:
+        import sounddevice
+
+        try:
+            sounddevice.check_output_settings(
+                device=device,
+                samplerate=audio.sample_rate,
+                channels=audio.channels,
+                dtype="int16",
+            )
+            return audio
+        except sounddevice.PortAudioError:
+            rate = default_rate(device, "output")
+    except Exception:
+        return audio
+    if rate == audio.sample_rate or audio.sample_width != 2:
+        return audio
+    pcm = resample_pcm16(audio.pcm, audio.channels, audio.sample_rate, rate)
+    return Audio(pcm=pcm, sample_rate=rate, channels=audio.channels, sample_width=2)
 
 
 async def play_wav(data: bytes, device: Device = None) -> None:
@@ -158,6 +210,8 @@ def player_for(
     async def play(data: bytes) -> None:
         audio = decode_wav(data)  # Reject bad audio before the mouth moves.
         url = os.environ.get(WINDOWS_AUDIO_URL_ENV)
+        if not url:
+            audio = await asyncio.to_thread(ready_for_speaker, audio, device)
         delay = config.delay_seconds
         if delay is None:
             delay = BRIDGE_DELAY_SECONDS if url else 0.0

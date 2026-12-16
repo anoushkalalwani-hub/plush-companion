@@ -3,10 +3,15 @@
 Speech-to-text output goes only to the conversation manager. The speaker only ever receives the
 manager's reply, which is validated generated text or a predefined template (invariant 4), or
 the generic fallback when speech-to-text fails (invariant 6).
+
+The one exception is a device command (D-030): when the whole utterance is a volume
+command it is handled on the device, never reaches the manager or the LLM, and nothing
+is spoken in reply.
 """
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -67,6 +72,7 @@ async def voice_turn(
     session,
     speaker: Speaker,
     stt_timeout_seconds: float = STT_TIMEOUT_SECONDS,
+    command: Callable[[str], Awaitable[Turn | None]] | None = None,
 ) -> Turn:
     started = time.monotonic()
     try:
@@ -89,6 +95,11 @@ async def voice_turn(
             note="nothing heard",
             timings_ms={"speech_to_text": stt_ms},
         )
+    if command is not None:
+        handled = await command(heard.strip())
+        if handled is not None:
+            handled.timings_ms = {"speech_to_text": stt_ms, **handled.timings_ms}
+            return handled
     turn = await text_turn(heard.strip(), manager, session, speaker)
     turn.timings_ms = {"speech_to_text": stt_ms, **turn.timings_ms}
     return turn

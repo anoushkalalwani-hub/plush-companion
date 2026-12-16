@@ -45,11 +45,19 @@ from backend.speech.openrouter_orpheus import (
     OpenRouterVoiceConfig,
     OpenRouterVoiceSpeaker,
 )
-from device.audio.cues import play_thinking_cue
+from backend.speech.speechify import SpeechifySpeaker, SpeechifyTTS, SpeechifyVoiceConfig
+from device.audio.cues import listen_start_wav, listen_stop_wav, play_cue, play_thinking_cue
 from device.audio.devices import device_from_text, list_devices
-from device.audio.microphone import MAX_SECONDS, pcm_to_wav, record_until, record_until_enter
+from device.audio.microphone import (
+    MAX_SECONDS,
+    SpeechEncoder,
+    record_until,
+    record_until_enter,
+    speech_wav,
+)
 from device.audio.mouth import MouthConfig, mouth_from_env
-from device.audio.playback import player_for
+from device.audio.playback import WINDOWS_AUDIO_URL_ENV, player_for
+from device.audio.volume import confirmation_wav, volume_command, volume_from_env
 from device.controls.button import TalkButton, pin_from_env
 from device.simulator.chat import Turn, text_turn, voice_turn
 from device.simulator.voices import FallbackSpeaker, backup_speaker
@@ -69,6 +77,40 @@ Winston Wags: laptop voice simulator
 """
 
 
+def _volume_commands(play):
+    """Spoken "volume up" / "quieter" for the Pi's own speaker (D-030), or None."""
+    if os.environ.get(WINDOWS_AUDIO_URL_ENV):
+        return None  # The sound comes out of the Windows computer, not the Pi.
+    volume = volume_from_env()
+    if volume is None:
+        return None
+    try:
+        level = volume.restore()
+        if level is not None:
+            print(f"Speaker volume: {level}% (last level chosen).")
+    except Exception:
+        pass  # Keep whatever level the speaker has.
+
+    async def command(heard: str) -> Turn | None:
+        direction = volume_command(heard)
+        if direction is None:
+            return None
+        turn = Turn(heard=heard, reply=None, source=None)
+        try:
+            before, after = await asyncio.to_thread(volume.change, direction)
+        except Exception as exc:
+            turn.note = f"volume change failed: {type(exc).__name__}"
+            return turn
+        turn.note = f"volume {before}% -> {after}%"
+        try:
+            await play(confirmation_wav(direction, changed=after != before))
+        except Exception as exc:
+            turn.note += f"; beep failed: {type(exc).__name__}"
+        return turn
+
+    return command
+
+
 def _show(turn: Turn) -> None:
     if turn.heard:
         print(f"  You:  {turn.heard}")
@@ -85,9 +127,12 @@ async def _chat(args: argparse.Namespace) -> int:
     if args.speaker == "mac":
         args.speaker = "system"
     if args.speaker is None:
-        # Kokoro when configured (D-025), then Cartesia (D-024), then the system voice.
+        # Kokoro when configured (D-025), then Speechify (D-031), then Cartesia (D-024),
+        # then the system voice.
         if os.environ.get("KOKORO_MODEL_PATH"):
             args.speaker = "kokoro"
+        elif os.environ.get("SPEECHIFY_API_KEY"):
+            args.speaker = "speechify"
         elif os.environ.get("CARTESIA_API_KEY"):
             args.speaker = "cartesia"
         else:
@@ -96,6 +141,7 @@ async def _chat(args: argparse.Namespace) -> int:
         groq = GroqConfig.from_env()
         speech = None if args.type else GroqSpeechConfig.from_env()
         voice = GroqVoiceConfig.from_env() if args.speaker == "groq" else None
+        speechify = SpeechifyVoiceConfig.from_env() if args.speaker == "speechify" else None
         cartesia = CartesiaConfig.from_env() if args.speaker == "cartesia" else None
         kokoro = KokoroConfig.from_env() if args.speaker == "kokoro" else None
     except (GroqConfigError, ValueError) as exc:
@@ -150,7 +196,7 @@ async def _chat(args: argparse.Namespace) -> int:
     system_voice = backup_speaker(
         voice=args.voice if args.speaker == "system" else None, rate=args.rate
     )
-    tts: GroqOrpheus | CartesiaTTS | None = None
+    tts: GroqOrpheus | CartesiaTTS | SpeechifyTTS | None = None
     backup_tts: OpenRouterOrpheus | None = None
     if kokoro:
         if args.voice:
@@ -173,10 +219,18 @@ async def _chat(args: argparse.Namespace) -> int:
             cartesia = replace(cartesia, voice_id=args.voice)
         tts = CartesiaTTS(cartesia)
         speaker = FallbackSpeaker(CartesiaSpeaker(tts, player=speech_play), system_voice)
-    elif voice:
-        if args.voice:
-            voice = replace(voice, voice=args.voice)
-        tts = GroqOrpheus(voice)
+    elif voice or speechify:
+        if speechify:
+            if args.voice:
+                speechify = replace(speechify, voice=args.voice)
+            tts = SpeechifyTTS(speechify)
+            primary = SpeechifySpeaker(tts, player=speech_play)
+            print(f"Voice: Speechify {speechify.voice}.")
+        else:
+            if args.voice:
+                voice = replace(voice, voice=args.voice)
+            tts = GroqOrpheus(voice)
+            primary = GroqVoiceSpeaker(tts, player=speech_play)
         backup = system_voice
         try:
             openrouter = OpenRouterVoiceConfig.from_env_if_set()
@@ -184,17 +238,18 @@ async def _chat(args: argparse.Namespace) -> int:
             print(f"OpenRouter backup voice off ({exc}).", file=sys.stderr)
             openrouter = None
         if openrouter:
-            # When Groq refuses (e.g. its daily limit), a similar Orpheus voice says the reply
+            # When the main voice fails (e.g. Groq's daily limit), an Orpheus voice says the reply
             # and the mouth still moves (D-028). The system voice stays the last resort.
             backup_tts = OpenRouterOrpheus(openrouter)
             backup = FallbackSpeaker(
                 OpenRouterVoiceSpeaker(backup_tts, player=speech_play), system_voice
             )
             print(f"Backup voice: OpenRouter Orpheus {openrouter.voice}.")
-        speaker = FallbackSpeaker(GroqVoiceSpeaker(tts, player=speech_play), backup)
+        speaker = FallbackSpeaker(primary, backup)
     else:
         speaker = system_voice
     session = sessions.create(device_id=DEVICE_ID)
+    device_command = None if args.type else _volume_commands(play)
 
     print(BANNER.format(threshold=args.threshold))
     if args.type:
@@ -222,26 +277,59 @@ async def _chat(args: argparse.Namespace) -> int:
                 if not await button.wait_for_press():
                     break
                 print("  Listening... let go of the button when you're done.")
+                # The start blip plays while recording starts, so no first word is lost.
+                start_cue = asyncio.create_task(play_cue(play, listen_start_wav()))
+                encoder = SpeechEncoder()  # Loads ffmpeg while the child talks.
                 pcm, rate = await asyncio.to_thread(
                     record_until,
                     lambda: button.wait_for_release(MAX_SECONDS),
                     input_device,
                 )
+                await start_cue
+                stop_cue = asyncio.create_task(play_cue(play, listen_stop_wav()))
                 if len(pcm) < 2 * rate * MIN_TALK_SECONDS:
+                    await stop_cue
+                    encoder.close()
                     print("  (too short: hold the button the whole time you talk)\n")
                     continue
-                if args.chime:
-                    await play_thinking_cue(play)
-                turn = await voice_turn(pcm_to_wav(pcm, rate), stt, manager, session, speaker)
+                # Compress while the stop blip plays; the blip ends before anything else plays.
+                audio, _ = await asyncio.gather(
+                    asyncio.to_thread(encoder.encode, speech_wav(pcm, rate)), stop_cue
+                )
+                # No thinking chime here: the stop blip already says Winston heard,
+                # and a second sound straight after it sounds like a double beep.
+                turn = await voice_turn(
+                    audio,
+                    stt,
+                    manager,
+                    session,
+                    speaker,
+                    command=device_command,
+                )
             else:
                 command = (await asyncio.to_thread(input, "[Enter] to talk > ")).strip()
                 if command.lower() in {"q", "quit", "exit"}:
                     break
                 print("  Listening... press Enter when you're done.")
+                start_cue = asyncio.create_task(play_cue(play, listen_start_wav()))
+                encoder = SpeechEncoder()
                 pcm, rate = await asyncio.to_thread(record_until_enter, input_device)
-                if args.chime:
-                    await play_thinking_cue(play)
-                turn = await voice_turn(pcm_to_wav(pcm, rate), stt, manager, session, speaker)
+                await start_cue
+                stop_cue = asyncio.create_task(play_cue(play, listen_stop_wav()))
+                # Compress while the stop blip plays; the blip ends before anything else plays.
+                audio, _ = await asyncio.gather(
+                    asyncio.to_thread(encoder.encode, speech_wav(pcm, rate)), stop_cue
+                )
+                # No thinking chime here: the stop blip already says Winston heard,
+                # and a second sound straight after it sounds like a double beep.
+                turn = await voice_turn(
+                    audio,
+                    stt,
+                    manager,
+                    session,
+                    speaker,
+                    command=device_command,
+                )
             _show(turn)
     except (KeyboardInterrupt, EOFError):
         print()
@@ -271,16 +359,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--speaker",
-        choices=["kokoro", "cartesia", "groq", "system", "mac"],
+        choices=["kokoro", "speechify", "cartesia", "groq", "system", "mac"],
         default=None,
         help="kokoro: local voice, nothing sent anywhere (default when KOKORO_MODEL_PATH is "
-        "set); cartesia: Cartesia (default when CARTESIA_API_KEY is set); groq: Groq Orpheus; "
+        "set); speechify: Speechify (default when SPEECHIFY_API_KEY is set); cartesia: "
+        "Cartesia (default when CARTESIA_API_KEY is set); groq: Groq Orpheus; "
         "system: the system voice only (macOS say, or espeak-ng on Linux; mac is an alias). "
         "The others fall back to the system voice if they fail.",
     )
     parser.add_argument(
         "--voice",
-        help="override the voice: a Kokoro voice (e.g. bm_fable), a Cartesia voice ID, a Groq "
+        help="override the voice: a Kokoro voice (e.g. bm_fable), a Speechify voice ID (e.g. "
+        "george), a Cartesia voice ID, a Groq "
         "voice (autumn, diana, hannah, "
         "austin, daniel, troy), or, with --speaker system, a macOS or espeak-ng voice name",
     )

@@ -46,6 +46,9 @@ Owners are `TBD` until someone is assigned.
 | D-027 | Mouth motor that moves while Winston speaks, and a temporary Windows audio bridge | Proposed: implemented for developer testing, awaiting owner sign-off | Anoushka Lalwani | Before any child use |
 | D-028 | OpenRouter Orpheus as Winston's backup voice when Groq's voice is refused **[safety]** | Proposed: implemented for adult developer testing, awaiting owner and teacher sign-off | Anoushka Lalwani | Before any child use |
 | D-029 | Push-to-talk button on the plush (hold to talk, let go to send) | Proposed: implemented for adult developer testing, awaiting owner sign-off | Anoushka Lalwani | Before any child use |
+| D-030 | Spoken volume commands handled on the device, outside the conversation pipeline **[safety]** | Proposed: implemented for adult developer testing, awaiting owner sign-off | Anoushka Lalwani | Before any child use |
+| D-031 | Speechify as Winston's voice (text-to-speech); speech-to-text stays on Groq **[safety]** | Proposed: implemented for adult developer testing, awaiting owner and teacher sign-off | Anoushka Lalwani | Before any child use |
+| D-032 | Winston's answers and safety checks reached through OpenRouter (same models) **[safety]** | Proposed: implemented for adult developer testing, awaiting owner and teacher sign-off | Anoushka Lalwani | Before any child use |
 
 ---
 
@@ -463,3 +466,44 @@ Owners are `TBD` until someone is assigned.
   - `device/audio/microphone.py`: `record_until(wait)` generalises `record_until_enter`; audio still stays in memory only.
 - **Not changed:** the safety pipeline, the models, the voice, the mouth. The button only replaces the Enter key.
 - **Open for the owner:** whether this button is the product's interaction button; an LED that shows when the microphone is listening; the physical mute switch, which is still not built.
+
+## D-030 — Spoken volume commands handled on the device, outside the conversation pipeline **[safety]**
+
+- **Status:** Proposed: implemented for adult developer testing; awaiting the owner's sign-off
+- **PRD refs:** none found for volume control. Touches pipeline invariant 1 ("every input is classified"), so it needs a human decision.
+- **Context:** With a USB speaker on the Pi there is no volume knob within reach of the plush. The developer asked to say "increase volume" and have it happen.
+- **What was built (agent-drafted, unreviewed):**
+  - `device/audio/volume.py`: when the whole transcript is one of a fixed list of phrases ("volume up", "louder", "decrease volume", "quieter" and similar, with an optional "Winston" or "please"), the ALSA mixer of the output card (matched by `AUDIO_OUTPUT_DEVICE`) moves one step (`WINSTON_VOLUME_STEP`, default 10%), never below 20% or above `WINSTON_VOLUME_MAX` (default 90%). A sentence that only contains "louder" is not a command and goes through the pipeline as before.
+  - `device/simulator/chat.py`: `voice_turn(..., command=...)` checks for a device command after speech-to-text. A command never reaches the conversation manager, the classifier or the LLM, and **nothing is spoken**: a rising or falling beep confirms it, so no reply wording is involved. Off with the Windows bridge (the Pi's speaker is not the one playing).
+  - The screen shows the before and after percent only; nothing is logged.
+- **Why it is flagged:** invariant 1 says every input is classified. Command utterances skip classification. They cannot cause generation or speech, but a human should decide whether that exception is acceptable, or whether commands should go through the classifier first.
+- **Open for the owner:** accept the exception or require classification; the phrase list; the volume floor and ceiling for a child's toy.
+
+Related latency change (same session): speech is sent to speech-to-text at 16 kHz instead of the microphone's 44.1 kHz (`device/audio/microphone.py: speech_wav`), about a third of the upload, since Whisper works at 16 kHz anyway. On the Pi's own speaker, Troy's 24 kHz audio is resampled (now with numpy) before the mouth starts, so the mouth no longer runs ahead of the voice (D-027).
+- **Update 2026-12-16 (agent-drafted, unreviewed):** live, "Turn volume up" and "Adjust volume down a little bit" were not recognised, because the fixed phrase list was too narrow. The matcher now accepts any short request made only of volume words (a verb or volume word, one direction, and words such as "a little bit" or "please"); any other word still sends the utterance to the conversation. The last level chosen is kept in `~/.config/winston/volume` and set again at start, because the USB speaker came back at 40% after a restart.
+
+## D-031 — Speechify as Winston's voice (text-to-speech); speech-to-text stays on Groq **[safety]**
+
+- **Status:** Proposed: implemented for adult developer testing; awaiting the owner's and teacher's sign-off
+- **PRD refs:** §9 (providers and privacy), D-003 (provider approval), D-023 (Groq voice), D-028 (backup voice)
+- **Context:** Groq's free tier limits Orpheus (Troy) to about 25 short clips a day, and the developer asked for a faster voice. Speechify was chosen by the developer on 2026-12-15. Measured on the Pi over a phone hotspot: the streaming endpoint returned 8 s of speech in 0.7–1.2 s.
+- **What was built (agent-drafted, unreviewed):**
+  - `backend/speech/speechify.py`: `POST https://api.speechify.ai/v1/audio/stream`, model `simba-3.2`, raw 16-bit PCM at 48 kHz (the USB speaker's own rate, so nothing is resampled). The whole reply is fetched before it plays, so the mouth follows it and a failure leaves nothing half-said. Angle brackets are removed so generated text can never be read as SSML. Errors carry status codes only; the key is never in a repr.
+  - Settings: `SPEECHIFY_API_KEY` (in the Pi's `.env` only), `SPEECHIFY_TTS_VOICE` (default `george`), `SPEECHIFY_TTS_MODEL`, `SPEECHIFY_TTS_SAMPLE_RATE`.
+  - Simulator: `--speaker speechify`, and the default when `SPEECHIFY_API_KEY` is set (after Kokoro). Falls back to OpenRouter Orpheus when configured, then the system voice. Groq Troy is still available with `--speaker groq`.
+- **Not changed:** the safety pipeline. Only validated text or a predefined template reaches the voice (invariant 4). Speech-to-text stays on Groq Whisper.
+- **Open for the owner and teacher:** whether Speechify is approved under D-003 (Winston's validated replies are sent to it); its data retention terms; the plan and its cost; the voice choice. The API key was pasted in a chat on 2026-12-15 and should be rotated before any wider use.
+
+## D-032 — Winston's answers and safety checks reached through OpenRouter (same models) **[safety]**
+
+- **Status:** Proposed: implemented for adult developer testing; awaiting the owner's and teacher's sign-off
+- **PRD refs:** §9 (providers and privacy), D-003 (provider approval), D-016 (moderation policy), D-031 (Speechify)
+- **Context:** On Groq's free tier the safety model allows about 2,000 tokens a minute, and each question uses two moderation calls of about 560 tokens. Most questions after the first in a minute were refused, so Winston gave the fallback reply even to "What's your favorite color?" (1 of the teacher's 24 example questions answered, 2026-12-15). Groq's paid tier could not be bought ("temporarily unavailable due to high demand"). The developer already had OpenRouter credit.
+- **What was built (agent-drafted, unreviewed):**
+  - `LLM_GATEWAY=openrouter` sends the chat, judge and moderation calls to `https://openrouter.ai/api/v1` with `OPENROUTER_API_KEY`. The default stays `groq`, and nothing changes without the setting.
+  - The same models (`openai/gpt-oss-20b`, `gpt-oss-120b`, `gpt-oss-safeguard-20b`), prompts, schemas, parsing and timeouts. Only OpenRouter's field names differ: `reasoning: {exclude: true, effort}` and `max_tokens`.
+  - Routing asks for Groq first, then Cerebras. Any other host must keep no data (`data_collection: deny`) and accept every field sent (`require_parameters`), so strict JSON output is never silently dropped.
+  - Speech-to-text stays on Groq Whisper directly.
+- **Measured (text only, on the Pi, 2026-12-16):** 22 of the teacher's 24 example questions answered, about 2.3 s each. The other two (a story and a new game) were too long and discarded by the 4-sentence rule (`too_many_sentences`), as designed. Without the host preference, slower hosts sometimes passed the 3 s validator timeout or returned malformed output; that failed closed to the fallback reply.
+- **Not changed:** the safety pipeline and its invariants. Every input is classified, and nothing unvalidated is spoken.
+- **Open for the owner and teacher:** whether OpenRouter is approved under D-003. Child turns and replies pass through it, as well as through the host it routes to. Also: its data retention terms, the cost, and whether the 4-sentence limit should allow short stories and games.

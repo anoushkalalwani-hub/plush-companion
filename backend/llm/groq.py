@@ -10,6 +10,12 @@ directly with httpx so every request field is explicit:
   echo the child's words.
 
 Models have no defaults and must be configured before live use.
+
+With LLM_GATEWAY=openrouter (D-032) the same models are reached through OpenRouter instead,
+because Groq's free tier refuses most questions after the first one in a minute. The
+requests are the same apart from OpenRouter's field names for reasoning and length, and they
+ask OpenRouter to route only to providers that keep no data and support every field sent
+(so strict JSON output is never silently dropped).
 """
 
 import json
@@ -31,6 +37,11 @@ from backend.safety.moderation_policy import (
 )
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+GATEWAYS = ("groq", "openrouter")
+# Hosts tried first through OpenRouter: the fastest for these models. Others are used only if
+# these are down, and still only when they keep no data and accept every field sent.
+OPENROUTER_PREFERRED_HOSTS = ("Groq", "Cerebras")
 
 # gpt-oss models reason before answering. Groq doesn't state whether reasoning tokens count
 # against max_completion_tokens on chat completions, so reserve room for them; the output
@@ -53,15 +64,21 @@ class GroqConfig:
     judge_reasoning_effort: str = "medium"
     moderation_reasoning_effort: str = "low"
     timeout_seconds: float = 10.0
+    base_url: str = GROQ_BASE_URL
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "GroqConfig":
-        names = ("GROQ_API_KEY", "GROQ_CHAT_MODEL", "GROQ_JUDGE_MODEL", "GROQ_MODERATION_MODEL")
+        gateway = (env.get("LLM_GATEWAY") or "groq").strip().lower()
+        if gateway not in GATEWAYS:
+            raise GroqConfigError(f"LLM_GATEWAY must be one of {', '.join(GATEWAYS)}")
+        key_name = "OPENROUTER_API_KEY" if gateway == "openrouter" else "GROQ_API_KEY"
+        names = (key_name, "GROQ_CHAT_MODEL", "GROQ_JUDGE_MODEL", "GROQ_MODERATION_MODEL")
         missing = [name for name in names if not env.get(name)]
         if missing:
             raise GroqConfigError(f"missing settings: {', '.join(missing)}")
         return cls(
-            api_key=env["GROQ_API_KEY"],
+            api_key=env[key_name],
+            base_url=OPENROUTER_BASE_URL if gateway == "openrouter" else GROQ_BASE_URL,
             chat_model=env["GROQ_CHAT_MODEL"],
             judge_model=env["GROQ_JUDGE_MODEL"],
             moderation_model=env["GROQ_MODERATION_MODEL"],
@@ -71,13 +88,19 @@ class GroqConfig:
 class GroqClient:
     def __init__(self, config: GroqConfig, http: httpx.AsyncClient | None = None) -> None:
         self._config = config
-        self._http = http or httpx.AsyncClient(base_url=GROQ_BASE_URL)
+        self._http = http or httpx.AsyncClient(base_url=config.base_url)
 
     async def aclose(self) -> None:
         await self._http.aclose()
 
+    @property
+    def via_openrouter(self) -> bool:
+        return self._config.base_url == OPENROUTER_BASE_URL
+
     async def complete(self, payload: dict[str, Any], timeout: float | None = None) -> str:
         """POST a chat completion and return the assistant text, or raise LLMError."""
+        if self.via_openrouter:
+            payload = for_openrouter(payload)
         try:
             response = await self._http.post(
                 "/chat/completions",
@@ -101,6 +124,26 @@ class GroqClient:
         if not isinstance(content, str):
             raise LLMError("groq response has no text")
         return content
+
+
+def for_openrouter(payload: dict[str, Any]) -> dict[str, Any]:
+    """The same request in OpenRouter's field names (D-032).
+
+    Reasoning stays excluded from the reply, the length limit is unchanged, and routing is
+    limited to providers that keep no data and accept every parameter sent, fastest first.
+    """
+    out = dict(payload)
+    effort = out.pop("reasoning_effort", None)
+    out.pop("include_reasoning", None)
+    out["reasoning"] = {"exclude": True, **({"effort": effort} if effort else {})}
+    if "max_completion_tokens" in out:
+        out["max_tokens"] = out.pop("max_completion_tokens")
+    out["provider"] = {
+        "order": list(OPENROUTER_PREFERRED_HOSTS),
+        "data_collection": "deny",
+        "require_parameters": True,
+    }
+    return out
 
 
 def _messages(system: str, user: str) -> list[dict[str, str]]:

@@ -1,6 +1,7 @@
 """Groq Whisper speech-to-text (D-003: approved for adult developer testing only).
 
-Audio is sent from memory as a multipart upload and never written to disk. Errors carry status
+Audio (WAV, or Ogg Opus for a smaller upload) is sent from memory as a multipart upload
+and never written to disk. Errors carry status
 codes and class names only: response bodies may echo the speaker's words.
 """
 
@@ -29,6 +30,13 @@ class GroqSpeechConfig:
         return cls(api_key=env["GROQ_API_KEY"], stt_model=env["GROQ_STT_MODEL"])
 
 
+def _named(audio: bytes) -> tuple[str, bytes, str]:
+    """The upload file name and type, from the audio header."""
+    if audio.startswith(b"OggS"):
+        return ("speech.ogg", audio, "audio/ogg")
+    return ("speech.wav", audio, "audio/wav")
+
+
 class GroqWhisper:
     def __init__(self, config: GroqSpeechConfig, http: httpx.AsyncClient | None = None) -> None:
         self._config = config
@@ -43,7 +51,7 @@ class GroqWhisper:
         try:
             response = await self._http.post(
                 "/audio/transcriptions",
-                files={"file": ("speech.wav", wav, "audio/wav")},
+                files={"file": _named(wav)},
                 data={
                     "model": self._config.stt_model,
                     "language": "en",

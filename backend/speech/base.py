@@ -14,7 +14,7 @@ class SpeechError(Exception):
 
 class SpeechToText(Protocol):
     async def transcribe(self, wav: bytes) -> str:
-        """Return the words in a WAV clip (possibly empty), or raise SpeechError."""
+        """Return the words in a WAV or Ogg Opus clip (possibly empty), or raise SpeechError."""
         ...
 
 
