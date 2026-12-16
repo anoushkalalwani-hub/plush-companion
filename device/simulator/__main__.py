@@ -17,6 +17,7 @@ import asyncio
 import importlib.util
 import os
 import sys
+import time
 from dataclasses import replace
 
 from backend.audit.events import AuditLogger
@@ -57,7 +58,7 @@ from device.audio.microphone import (
 )
 from device.audio.mouth import MouthConfig, mouth_from_env
 from device.audio.playback import WINDOWS_AUDIO_URL_ENV, player_for
-from device.audio.volume import confirmation_wav, volume_command, volume_from_env
+from device.audio.volume import VolumeListener, confirmation_wav, volume_from_env
 from device.controls.button import TalkButton, pin_from_env
 from device.simulator.chat import Turn, text_turn, voice_turn
 from device.simulator.voices import FallbackSpeaker, backup_speaker
@@ -91,8 +92,10 @@ def _volume_commands(play):
     except Exception:
         pass  # Keep whatever level the speaker has.
 
+    listener = VolumeListener()
+
     async def command(heard: str) -> Turn | None:
-        direction = volume_command(heard)
+        direction = listener.direction(heard, time.monotonic())
         if direction is None:
             return None
         turn = Turn(heard=heard, reply=None, source=None)

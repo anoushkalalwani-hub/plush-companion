@@ -120,6 +120,44 @@ def volume_command(heard: str) -> str | None:
     return directions.pop() if anchored else None
 
 
+FOLLOW_UP_SECONDS = 30.0
+_FOLLOW_UP_DIRECTION = {
+    UP: {"up", "louder", "higher"},
+    DOWN: {"down", "quieter", "softer", "lower"},
+}
+
+
+def follow_up_command(heard: str) -> str | None:
+    """UP or DOWN for a bare follow-up such as "a little more down" or "up again".
+
+    Only used right after a volume command (see VolumeListener): on its own, "up" means nothing.
+    """
+    text = heard.lower().replace("'", "").replace("%", " percent ")
+    words = re.sub(r"[^a-z0-9 ]+", " ", text).split()
+    if not words or len(words) > 8:
+        return None
+    known = _GLUE | _NUMBERS | _FOLLOW_UP_DIRECTION[UP] | _FOLLOW_UP_DIRECTION[DOWN]
+    if any(word not in known and not word.isdigit() for word in words):
+        return None
+    directions = {d for d, ws in _FOLLOW_UP_DIRECTION.items() if any(w in ws for w in words)}
+    return directions.pop() if len(directions) == 1 else None
+
+
+class VolumeListener:
+    """Recognises volume commands, and bare follow-ups within 30 s of the last one."""
+
+    def __init__(self, window: float = FOLLOW_UP_SECONDS) -> None:
+        self._window = window
+        self._last: float | None = None
+
+    def direction(self, heard: str, now: float) -> str | None:
+        found = volume_command(heard)
+        if found is None and self._last is not None and now - self._last <= self._window:
+            found = follow_up_command(heard)
+        self._last = now if found is not None else None
+        return found
+
+
 Runner = Callable[[list[str]], str]
 
 

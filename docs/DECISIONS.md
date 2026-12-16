@@ -481,6 +481,7 @@ Owners are `TBD` until someone is assigned.
 
 Related latency change (same session): speech is sent to speech-to-text at 16 kHz instead of the microphone's 44.1 kHz (`device/audio/microphone.py: speech_wav`), about a third of the upload, since Whisper works at 16 kHz anyway. On the Pi's own speaker, Troy's 24 kHz audio is resampled (now with numpy) before the mouth starts, so the mouth no longer runs ahead of the voice (D-027).
 - **Update 2026-12-16 (agent-drafted, unreviewed):** live, "Turn volume up" and "Adjust volume down a little bit" were not recognised, because the fixed phrase list was too narrow. The matcher now accepts any short request made only of volume words (a verb or volume word, one direction, and words such as "a little bit" or "please"); any other word still sends the utterance to the conversation. The last level chosen is kept in `~/.config/winston/volume` and set again at start, because the USB speaker came back at 40% after a restart.
+- **Update 2026-12-16 (agent-drafted, unreviewed):** within 30 s of a volume command, a bare follow-up made only of direction and amount words ("a little more down", "up a bit") also counts. Any other turn ends that window, so "up" on its own is never a command.
 
 ## D-031 — Speechify as Winston's voice (text-to-speech); speech-to-text stays on Groq **[safety]**
 
